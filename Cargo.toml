@@ -1,0 +1,17 @@
+[workspace]
+resolver = "3"
+members = ["crates/neru-server", "crates/neru-store"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.100.1"
+license = "Unlicense"
+repository = "https://github.com/thilapia/neru"
+categories = ["database", "database-implementations"]
+
+[workspace.dependencies]
+# logging
+tracing = { version = "0.1.44" }
+
+# error handling
+thiserror = { version = "2.0.21" }
