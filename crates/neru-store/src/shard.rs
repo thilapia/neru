@@ -109,6 +109,6 @@ mod tests {
 
         let entry = shard.get("a").unwrap();
         assert_eq!(**entry.value(), new_value, "data layout does not match the new value");
-        assert_eq!(entry.ttl(), 0, "ttl does not match the new entry");
+        assert_eq!(entry.expires_at(), 0, "ttl does not match the new entry");
     }
 }
