@@ -1,5 +1,5 @@
 use super::commands::execute;
-use futures_util::SinkExt;
+use futures_util::{FutureExt, SinkExt};
 use neru_store::Store;
 use redis_protocol::codec::Resp2;
 use redis_protocol::error::RedisProtocolError;
@@ -10,14 +10,18 @@ use tokio_stream::StreamExt;
 use tokio_util::codec::Framed;
 use tokio_util::sync::CancellationToken;
 
+const MAX_REPLIES_PER_BATCH: usize = 64;
+
 pub(super) async fn connection_handler(
     stream: TcpStream,
     store: Arc<Store>,
     shutdown: CancellationToken,
 ) -> Result<(), RedisProtocolError> {
+    stream.set_nodelay(true)?;
+
     let mut connection = Framed::new(stream, Resp2::default());
 
-    loop {
+    'connection: loop {
         let frame = tokio::select! {
             biased;
             _ = shutdown.cancelled() => break,
@@ -28,8 +32,27 @@ pub(super) async fn connection_handler(
             break;
         };
 
-        // Once a command has started, finish sending its reply before checking shutdown.
-        connection.send(execute(&store, frame)).await?;
+        connection.feed(execute(&store, frame)).await?;
+
+        // Drain buffered requests in order. A partial frame must not delay pending replies.
+        for _ in 1..MAX_REPLIES_PER_BATCH {
+            if connection.read_buffer().is_empty() {
+                break;
+            }
+            if shutdown.is_cancelled() {
+                break 'connection;
+            }
+            match connection.try_next().now_or_never() {
+                Some(Ok(Some(frame))) => connection.feed(execute(&store, frame)).await?,
+                Some(Ok(None)) => break 'connection,
+                Some(Err(error)) => {
+                    SinkExt::<BytesFrame>::flush(&mut connection).await?;
+                    return Err(error);
+                }
+                None => break,
+            }
+        }
+        SinkExt::<BytesFrame>::flush(&mut connection).await?;
     }
 
     SinkExt::<BytesFrame>::close(&mut connection).await
@@ -43,6 +66,58 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn enables_nodelay_on_the_accepted_socket() -> color_eyre::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let mut client = TcpStream::connect(listener.local_addr()?).await?;
+        let (socket, _) = listener.accept().await?;
+        socket.set_nodelay(false)?;
+        let socket = socket.into_std()?;
+        let probe = socket.try_clone()?;
+        let store = Store::new(NonZeroUsize::MIN, NonZeroU64::MIN);
+        let handler = tokio::spawn(connection_handler(
+            TcpStream::from_std(socket)?,
+            store,
+            CancellationToken::new(),
+        ));
+
+        client.write_all(b"*1\r\n$4\r\nPING\r\n").await?;
+        let mut reply = [0; 7];
+        timeout(Duration::from_secs(3), client.read_exact(&mut reply)).await??;
+        assert_eq!(&reply, b"+PONG\r\n");
+        assert!(probe.nodelay()?);
+        drop((probe, client));
+        timeout(Duration::from_secs(3), handler).await???;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn flushes_replies_before_waiting_for_the_rest_of_a_command() -> color_eyre::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let mut client = TcpStream::connect(listener.local_addr()?).await?;
+        let (socket, _) = listener.accept().await?;
+        let store = Store::new(NonZeroUsize::MIN, NonZeroU64::MIN);
+        let handler = tokio::spawn(connection_handler(socket, store, CancellationToken::new()));
+
+        client
+            .write_all(b"*1\r\n$4\r\nPING\r\n*1\r\n$4\r\nPI")
+            .await?;
+        let mut reply = [0; 7];
+        timeout(Duration::from_secs(3), client.read_exact(&mut reply)).await??;
+        assert_eq!(&reply, b"+PONG\r\n");
+
+        let mut remaining = b"NG\r\n".to_vec();
+        remaining.extend(b"*1\r\n$4\r\nPING\r\n".repeat(128));
+        client.write_all(&remaining).await?;
+        client.shutdown().await?;
+
+        let mut replies = Vec::new();
+        timeout(Duration::from_secs(3), client.read_to_end(&mut replies)).await??;
+        assert_eq!(replies, b"+PONG\r\n".repeat(129));
+        timeout(Duration::from_secs(3), handler).await???;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn pipelined_commands_run_in_order_and_share_the_store() -> color_eyre::Result<()> {
