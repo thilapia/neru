@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// An entry contains the data and metadata of what was saved into the key-value store.
 #[derive(Clone)]
@@ -30,5 +31,54 @@ impl Entry {
 
     pub fn expires_at(&self) -> u64 {
         self.expires_at
+    }
+}
+
+/// Wrapper around an [Entry] used to add store-internal metadata and other controls.
+pub(crate) struct StoredEntry {
+    /// The inner entry that this wraps.
+    entry: Entry,
+
+    /// Unix timestamp (millis) of when this was last accessed which considers either updating or
+    /// retrieving.
+    last_used: AtomicU64,
+}
+
+impl StoredEntry {
+    pub fn new(entry: Entry, stamp: u64) -> Self {
+        Self {
+            entry,
+            last_used: AtomicU64::new(stamp),
+        }
+    }
+
+    /// Update the last used stamp on this entry wrapper.
+    ///
+    /// It uses proper atomic operations to guarantee that ordering is kept.
+    pub fn touch(&self, stamp: u64) {
+        self.last_used.fetch_max(stamp, Ordering::Relaxed);
+    }
+
+    pub fn entry(&self) -> &Entry {
+        &self.entry
+    }
+
+    pub fn last_used(&self) -> u64 {
+        self.last_used.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Entry, StoredEntry};
+
+    #[test]
+    fn delayed_touch_preserves_newer_stamp() {
+        let entry = StoredEntry::new(Entry::new([0u8], 0), 1);
+        assert_eq!(entry.last_used(), 1);
+
+        entry.touch(3);
+        entry.touch(2);
+        assert_eq!(entry.last_used(), 3);
     }
 }

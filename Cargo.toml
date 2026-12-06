@@ -10,6 +10,9 @@ repository = "https://github.com/thilapia/neru"
 categories = ["database", "database-implementations"]
 
 [workspace.dependencies]
+# util
+chrono = { version = "0.4.45", features = ["clock"] }
+
 # logging
 tracing = { version = "0.1.44" }
 

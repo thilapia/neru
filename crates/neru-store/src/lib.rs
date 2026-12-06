@@ -5,5 +5,7 @@
 
 mod entry;
 mod shard;
+mod store;
 
-pub(crate) use entry::Entry;
+pub use entry::Entry;
+pub use store::Store;
