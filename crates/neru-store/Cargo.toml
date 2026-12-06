@@ -13,3 +13,10 @@ chrono = { workspace = true }
 
 # error handling
 thiserror = { workspace = true }
+
+[dev-dependencies]
+criterion = "0.8.2"
+
+[[bench]]
+name = "raw_store"
+harness = false
