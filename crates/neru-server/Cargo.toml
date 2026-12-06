@@ -8,3 +8,5 @@ repository.workspace = true
 categories.workspace = true
 
 [dependencies]
+# internal
+neru-store = { workspace = true }

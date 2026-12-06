@@ -10,6 +10,9 @@ repository = "https://github.com/thilapia/neru"
 categories = ["database", "database-implementations"]
 
 [workspace.dependencies]
+# internal
+neru-store = { path = "crates/neru-store" }
+
 # util
 chrono = { version = "0.4.45", features = ["clock"] }
 

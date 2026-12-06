@@ -138,6 +138,9 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 [[package]]
 name = "neru-server"
 version = "0.1.0"
+dependencies = [
+ "neru-store",
+]
 
 [[package]]
 name = "neru-store"
