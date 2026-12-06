@@ -2,7 +2,7 @@ use crate::entry::StoredEntry;
 use crate::shard::Shard;
 use crate::{Entry, StoreError};
 use std::hash::{BuildHasher, RandomState};
-use std::num::NonZeroU64;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
@@ -24,8 +24,8 @@ pub struct Store {
 }
 
 impl Store {
-    pub fn new(shards_count: usize, maximum_memory_limit: NonZeroU64) -> Arc<Self> {
-        let shards: Arc<[Shard]> = (0..shards_count).map(|_| Shard::new()).collect();
+    pub fn new(shards_count: NonZeroUsize, maximum_memory_limit: NonZeroU64) -> Arc<Self> {
+        let shards: Arc<[Shard]> = (0..shards_count.get()).map(|_| Shard::new()).collect();
         let shard_hasher = RandomState::new();
 
         Arc::new(Self {
@@ -72,10 +72,11 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::num::NonZeroUsize;
 
     #[test]
     fn get_returns_only_live_entries() {
-        let store = Store::new(2, NonZeroU64::new(2).unwrap());
+        let store = Store::new(NonZeroUsize::new(2).unwrap(), NonZeroU64::new(2).unwrap());
         store.set("live", Entry::new([1u8], 0)).unwrap();
         store.set("expired", Entry::new([2u8], 1)).unwrap();
 
@@ -86,7 +87,7 @@ mod tests {
 
     #[test]
     fn replacing_an_expired_entry_makes_the_key_readable_again() {
-        let store = Store::new(2, NonZeroU64::new(2).unwrap());
+        let store = Store::new(NonZeroUsize::new(2).unwrap(), NonZeroU64::new(2).unwrap());
         store.set("key", Entry::new([1u8], 1)).unwrap();
         assert!(store.get("key").is_none());
 
@@ -99,7 +100,7 @@ mod tests {
 
     #[test]
     fn keys_on_different_shards_share_the_store_limit() {
-        let store = Store::new(2, NonZeroU64::new(4).unwrap());
+        let store = Store::new(NonZeroUsize::new(2).unwrap(), NonZeroU64::new(4).unwrap());
         let first_key = "first";
         let first_shard = store.shard_for_key(first_key);
         let second_key = (0..128)
@@ -125,7 +126,7 @@ mod tests {
 
     #[test]
     fn rejected_replacement_preserves_the_previous_entry() {
-        let store = Store::new(2, NonZeroU64::new(2).unwrap());
+        let store = Store::new(NonZeroUsize::new(2).unwrap(), NonZeroU64::new(2).unwrap());
         store.set("key", Entry::new([1u8], u64::MAX)).unwrap();
         assert!(matches!(
             store.set("key", Entry::new([2u8; 3], 0)),
