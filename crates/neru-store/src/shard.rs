@@ -1,8 +1,8 @@
-use crate::Entry;
 use crate::entry::StoredEntry;
+use crate::{Entry, StoreError};
 use std::collections::HashMap;
-use std::sync::atomic::AtomicU64;
-use std::sync::{RwLock, atomic};
+use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A shard is where the key-value pairs lives.
 ///
@@ -10,7 +10,10 @@ use std::sync::{RwLock, atomic};
 /// are lock-optimized given the constraints so that a shard stays locked for the minimum possible
 /// amount of cycles.
 pub struct Shard {
+    /// Entries by key, protected by a lock that allows concurrent readers.
     inner: RwLock<HashMap<String, StoredEntry>>,
+
+    /// Value bytes stored in this shard, readable without locking the entries.
     storage_usage: AtomicU64,
 }
 
@@ -22,13 +25,17 @@ impl Shard {
         }
     }
 
-    /// Set a new [Entry] associated with a specific key.
+    /// Inserts or replaces an entry while enforcing the store-wide value byte limit.
     ///
-    /// This function effectively replaces any existing entry data.
-    pub fn set(&self, key: impl Into<String>, stored_entry: StoredEntry) {
-        let key = key.into();
-        let entry_value_len = stored_entry.entry().value().len() as u64;
-
+    /// Returns [`StoreError::MemoryLimitReached`] if the reservation would exceed the limit.
+    pub fn set_with_limit(
+        &self,
+        key: String,
+        stored_entry: StoredEntry,
+        total_usage: &AtomicU64,
+        limit: u64,
+    ) -> Result<(), StoreError> {
+        let new_len = stored_entry.entry().value().len() as u64;
         let mut entries = self.inner.write().unwrap_or_else(|err| {
             let entries = err.into_inner();
             let usage = entries
@@ -36,98 +43,192 @@ impl Shard {
                 .map(|stored_entry| stored_entry.entry().value().len() as u64)
                 .sum();
 
-            self.storage_usage.store(usage, atomic::Ordering::Relaxed);
+            self.storage_usage.store(usage, Ordering::Relaxed);
             self.inner.clear_poison();
 
             entries
         });
-        let old_entry = entries.insert(key, stored_entry);
-        let old_entry_len = old_entry
-            .map(|stored_entry| stored_entry.entry().value().len() as u64)
-            .unwrap_or(0);
 
-        if entry_value_len >= old_entry_len {
-            self.storage_usage
-                .fetch_add(entry_value_len - old_entry_len, atomic::Ordering::Relaxed);
-        } else {
-            self.storage_usage
-                .fetch_sub(old_entry_len - entry_value_len, atomic::Ordering::Relaxed);
+        let old_len = entries
+            .get(&key)
+            .map_or(0, |existing| existing.entry().value().len() as u64);
+
+        let grown = new_len.saturating_sub(old_len);
+        let freed = old_len.saturating_sub(new_len);
+
+        if grown > 0 {
+            total_usage
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                    used.checked_add(grown).filter(|&next| next <= limit)
+                })
+                .map_err(|_| StoreError::MemoryLimitReached)?;
         }
+
+        entries.insert(key, stored_entry);
+
+        if grown > 0 {
+            self.storage_usage.fetch_add(grown, Ordering::Relaxed);
+        } else {
+            self.storage_usage.fetch_sub(freed, Ordering::Relaxed);
+            total_usage.fetch_sub(freed, Ordering::Relaxed);
+        }
+
+        Ok(())
     }
 
-    /// Retrieves an existing [Entry] in the shard.
-    ///
-    /// In case that the entry does not exist, [None] is returned.
+    /// Retrieves a live [Entry] and updates its last-used timestamp.
     pub fn get(&self, key: &str) -> Option<Entry> {
         let entries = self.inner.read().unwrap_or_else(|err| err.into_inner());
-        entries
-            .get(key)
-            .map(|stored_entry| stored_entry.entry().clone())
+        let stored_entry = entries.get(key)?;
+        let entry = stored_entry.entry();
+        let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+        let expires_at = entry.expires_at();
+
+        if expires_at != 0 && now_ms >= expires_at {
+            return None;
+        }
+
+        stored_entry.touch(now_ms);
+
+        Some(entry.clone())
     }
 
     /// Retrieves the amount in bytes of the data stored in this shard.
     pub fn storage_usage(&self) -> u64 {
-        self.storage_usage.load(atomic::Ordering::Relaxed)
+        self.storage_usage.load(Ordering::Relaxed)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Barrier;
+    use std::thread;
 
     #[test]
-    fn with_subsequential_sets_must_have_correct_storage_usage() {
+    fn inserts_count_bytes_in_the_shard_and_store() {
         let shard = Shard::new();
+        let total_usage = AtomicU64::new(0);
 
-        shard.set("a", StoredEntry::new(Entry::new([0; 4], 0), 1));
-        shard.set("b", StoredEntry::new(Entry::new([1; 4], 0), 2));
-        shard.set("c", StoredEntry::new(Entry::new([2; 2], 0), 3));
-        shard.set("d", StoredEntry::new(Entry::new([3; 7], 0), 4));
-        shard.set("e", StoredEntry::new(Entry::new([4; 1], 0), 5));
+        for (key, len) in [("a", 4), ("b", 4), ("c", 2), ("d", 7), ("e", 1)] {
+            let entry = StoredEntry::new(Entry::new(vec![0u8; len], 0), 1);
+            shard
+                .set_with_limit(key.into(), entry, &total_usage, 18)
+                .unwrap();
+        }
 
-        assert_eq!(
-            shard.storage_usage(),
-            18,
-            "memory usage accounting does not match"
-        );
+        assert_eq!(shard.storage_usage(), 18);
+        assert_eq!(total_usage.load(Ordering::Relaxed), 18);
     }
 
     #[test]
-    fn with_same_key_storage_usage_must_be_updated() {
+    fn replacing_a_value_counts_only_the_size_difference() {
         let shard = Shard::new();
-        shard.set("a", StoredEntry::new(Entry::new([0; 4], 0), 1));
-        shard.set("a", StoredEntry::new(Entry::new([1; 5], 0), 2));
-        assert_eq!(
-            shard.storage_usage(),
-            5,
-            "storage usage accounting does not match"
-        );
+        let total_usage = AtomicU64::new(0);
 
-        let shard = Shard::new();
-        shard.set("b", StoredEntry::new(Entry::new([0; 4], 0), 1));
-        shard.set("b", StoredEntry::new(Entry::new([1; 2], 0), 2));
-        assert_eq!(
-            shard.storage_usage(),
-            2,
-            "storage usage accounting does not match"
-        );
+        for len in [4, 5, 5, 2] {
+            let entry = StoredEntry::new(Entry::new(vec![0u8; len], 0), 1);
+            shard
+                .set_with_limit("a".into(), entry, &total_usage, 5)
+                .unwrap();
+
+            assert_eq!(shard.storage_usage(), len as u64);
+            assert_eq!(total_usage.load(Ordering::Relaxed), len as u64);
+        }
     }
 
     #[test]
-    fn with_same_key_value_must_be_replaced() {
+    fn replacing_an_entry_updates_its_value_and_expiration() {
         let shard = Shard::new();
-        let original_value = [0u8; 32];
-        let new_value = [1u8; 8];
+        let total_usage = AtomicU64::new(0);
+        let original = StoredEntry::new(Entry::new([0u8; 32], 8), 1);
+        let replacement = StoredEntry::new(Entry::new([1u8; 8], 0), 2);
 
-        shard.set("a", StoredEntry::new(Entry::new(original_value, 8), 1));
-        shard.set("a", StoredEntry::new(Entry::new(new_value, 0), 2));
+        shard
+            .set_with_limit("a".into(), original, &total_usage, 32)
+            .unwrap();
+        shard
+            .set_with_limit("a".into(), replacement, &total_usage, 32)
+            .unwrap();
 
         let entry = shard.get("a").unwrap();
-        assert_eq!(
-            **entry.value(),
-            new_value,
-            "data layout does not match the new value"
-        );
-        assert_eq!(entry.expires_at(), 0, "ttl does not match the new entry");
+        assert_eq!(**entry.value(), [1u8; 8]);
+        assert_eq!(entry.expires_at(), 0);
+    }
+
+    #[test]
+    fn rejected_replacement_preserves_entry_and_usage() {
+        let shard = Shard::new();
+        let total_usage = AtomicU64::new(0);
+        let original = StoredEntry::new(Entry::new([0u8; 4], u64::MAX), 1);
+        let replacement = StoredEntry::new(Entry::new([1u8; 5], 0), 2);
+
+        shard
+            .set_with_limit("a".into(), original, &total_usage, 4)
+            .unwrap();
+        assert!(matches!(
+            shard.set_with_limit("a".into(), replacement, &total_usage, 4),
+            Err(StoreError::MemoryLimitReached)
+        ));
+
+        let entry = shard.get("a").unwrap();
+        assert_eq!(**entry.value(), [0u8; 4]);
+        assert_eq!(entry.expires_at(), u64::MAX);
+        assert_eq!(shard.storage_usage(), 4);
+        assert_eq!(total_usage.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn get_updates_last_used_for_a_live_entry() {
+        let shard = Shard::new();
+        let total_usage = AtomicU64::new(0);
+        let entry = StoredEntry::new(Entry::new([0u8], 0), 0);
+        shard
+            .set_with_limit("live".into(), entry, &total_usage, 1)
+            .unwrap();
+
+        assert!(shard.get("live").is_some());
+        assert!(shard.inner.read().unwrap()["live"].last_used() > 0);
+    }
+
+    #[test]
+    fn get_skips_expired_entries_without_touching_or_removing_them() {
+        let shard = Shard::new();
+        let total_usage = AtomicU64::new(0);
+        let entry = StoredEntry::new(Entry::new([0u8], 1), 0);
+        shard
+            .set_with_limit("expired".into(), entry, &total_usage, 1)
+            .unwrap();
+
+        assert!(shard.get("expired").is_none());
+        assert_eq!(shard.inner.read().unwrap()["expired"].last_used(), 0);
+        assert_eq!(shard.storage_usage(), 1);
+        assert_eq!(total_usage.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn concurrent_writes_to_different_shards_share_the_limit() {
+        let shards = [Shard::new(), Shard::new()];
+        let total_usage = AtomicU64::new(0);
+        let start = Barrier::new(shards.len());
+
+        let results = thread::scope(|scope| {
+            let writes = shards.each_ref().map(|shard| {
+                scope.spawn(|| {
+                    let entry = StoredEntry::new(Entry::new([0u8; 4], 0), 1);
+                    start.wait();
+                    shard.set_with_limit("a".into(), entry, &total_usage, 4)
+                })
+            });
+            writes.map(|write| write.join().unwrap())
+        });
+
+        assert!(matches!(
+            results,
+            [Ok(()), Err(StoreError::MemoryLimitReached)]
+                | [Err(StoreError::MemoryLimitReached), Ok(())]
+        ));
+        assert_eq!(shards.iter().map(Shard::storage_usage).sum::<u64>(), 4);
+        assert_eq!(total_usage.load(Ordering::Relaxed), 4);
     }
 }

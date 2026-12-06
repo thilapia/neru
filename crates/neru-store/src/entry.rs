@@ -45,18 +45,18 @@ pub(crate) struct StoredEntry {
 }
 
 impl StoredEntry {
-    pub fn new(entry: Entry, stamp: u64) -> Self {
+    pub fn new(entry: Entry, timestamp: u64) -> Self {
         Self {
             entry,
-            last_used: AtomicU64::new(stamp),
+            last_used: AtomicU64::new(timestamp),
         }
     }
 
     /// Update the last used stamp on this entry wrapper.
     ///
     /// It uses proper atomic operations to guarantee that ordering is kept.
-    pub fn touch(&self, stamp: u64) {
-        self.last_used.fetch_max(stamp, Ordering::Relaxed);
+    pub fn touch(&self, timestamp: u64) {
+        self.last_used.fetch_max(timestamp, Ordering::Relaxed);
     }
 
     pub fn entry(&self) -> &Entry {

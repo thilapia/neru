@@ -10,3 +10,6 @@ categories.workspace = true
 [dependencies]
 # util
 chrono = { workspace = true }
+
+# error handling
+thiserror = { workspace = true }
