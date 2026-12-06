@@ -13,11 +13,23 @@ categories = ["database", "database-implementations"]
 # internal
 neru-store = { path = "crates/neru-store" }
 
+# async
+futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }
+tokio = { version = "1.54.1", features = ["full"] }
+tokio-util = { version = "0.7.20", features = ["full"] }
+tokio-stream = { version = "0.1.19", features = ["full"] }
+
+# types
+bytes = { version = "1.12.2" }
+
 # util
 chrono = { version = "0.4.45", features = ["clock"] }
+redis-protocol = { version = "6.0.0", features = ["bytes", "codec"] }
 
 # logging
 tracing = { version = "0.1.44" }
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
 # error handling
 thiserror = { version = "2.0.21" }
+color-eyre = { version = "0.6.5" }
