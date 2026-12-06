@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// amount of cycles.
 pub struct Shard {
     /// Entries by key, protected by a lock that allows concurrent readers.
-    inner: RwLock<HashMap<String, StoredEntry>>,
+    inner: RwLock<HashMap<Box<[u8]>, StoredEntry>>,
 
     /// Value bytes stored in this shard, readable without locking the entries.
     storage_usage: AtomicU64,
@@ -30,7 +30,7 @@ impl Shard {
     /// Returns [`StoreError::MemoryLimitReached`] if the reservation would exceed the limit.
     pub fn set_with_limit(
         &self,
-        key: String,
+        key: &[u8],
         stored_entry: StoredEntry,
         total_usage: &AtomicU64,
         limit: u64,
@@ -49,8 +49,9 @@ impl Shard {
             entries
         });
 
-        let old_len = entries
-            .get(&key)
+        let existing = entries.get_mut(key);
+        let old_len = existing
+            .as_ref()
             .map_or(0, |existing| existing.entry().value().len() as u64);
 
         let grown = new_len.saturating_sub(old_len);
@@ -64,7 +65,11 @@ impl Shard {
                 .map_err(|_| StoreError::MemoryLimitReached)?;
         }
 
-        entries.insert(key, stored_entry);
+        if let Some(existing) = existing {
+            *existing = stored_entry;
+        } else {
+            entries.insert(key.into(), stored_entry);
+        }
 
         if grown > 0 {
             self.storage_usage.fetch_add(grown, Ordering::Relaxed);
@@ -77,7 +82,7 @@ impl Shard {
     }
 
     /// Retrieves a live [Entry] and updates its last-used timestamp.
-    pub fn get(&self, key: &str) -> Option<Entry> {
+    pub fn get(&self, key: &[u8]) -> Option<Entry> {
         let entries = self.inner.read().unwrap_or_else(|err| err.into_inner());
         let stored_entry = entries.get(key)?;
         let entry = stored_entry.entry();
@@ -113,7 +118,7 @@ mod tests {
         for (key, len) in [("a", 4), ("b", 4), ("c", 2), ("d", 7), ("e", 1)] {
             let entry = StoredEntry::new(Entry::new(vec![0u8; len], 0), 1);
             shard
-                .set_with_limit(key.into(), entry, &total_usage, 18)
+                .set_with_limit(key.as_bytes(), entry, &total_usage, 18)
                 .unwrap();
         }
 
@@ -128,9 +133,7 @@ mod tests {
 
         for len in [4, 5, 5, 2] {
             let entry = StoredEntry::new(Entry::new(vec![0u8; len], 0), 1);
-            shard
-                .set_with_limit("a".into(), entry, &total_usage, 5)
-                .unwrap();
+            shard.set_with_limit(b"a", entry, &total_usage, 5).unwrap();
 
             assert_eq!(shard.storage_usage(), len as u64);
             assert_eq!(total_usage.load(Ordering::Relaxed), len as u64);
@@ -145,13 +148,13 @@ mod tests {
         let replacement = StoredEntry::new(Entry::new([1u8; 8], 0), 2);
 
         shard
-            .set_with_limit("a".into(), original, &total_usage, 32)
+            .set_with_limit(b"a", original, &total_usage, 32)
             .unwrap();
         shard
-            .set_with_limit("a".into(), replacement, &total_usage, 32)
+            .set_with_limit(b"a", replacement, &total_usage, 32)
             .unwrap();
 
-        let entry = shard.get("a").unwrap();
+        let entry = shard.get(b"a").unwrap();
         assert_eq!(**entry.value(), [1u8; 8]);
         assert_eq!(entry.expires_at(), 0);
     }
@@ -164,14 +167,14 @@ mod tests {
         let replacement = StoredEntry::new(Entry::new([1u8; 5], 0), 2);
 
         shard
-            .set_with_limit("a".into(), original, &total_usage, 4)
+            .set_with_limit(b"a", original, &total_usage, 4)
             .unwrap();
         assert!(matches!(
-            shard.set_with_limit("a".into(), replacement, &total_usage, 4),
+            shard.set_with_limit(b"a", replacement, &total_usage, 4),
             Err(StoreError::MemoryLimitReached)
         ));
 
-        let entry = shard.get("a").unwrap();
+        let entry = shard.get(b"a").unwrap();
         assert_eq!(**entry.value(), [0u8; 4]);
         assert_eq!(entry.expires_at(), u64::MAX);
         assert_eq!(shard.storage_usage(), 4);
@@ -184,11 +187,11 @@ mod tests {
         let total_usage = AtomicU64::new(0);
         let entry = StoredEntry::new(Entry::new([0u8], 0), 0);
         shard
-            .set_with_limit("live".into(), entry, &total_usage, 1)
+            .set_with_limit(b"live", entry, &total_usage, 1)
             .unwrap();
 
-        assert!(shard.get("live").is_some());
-        assert!(shard.inner.read().unwrap()["live"].last_used() > 0);
+        assert!(shard.get(b"live").is_some());
+        assert!(shard.inner.read().unwrap()[b"live".as_slice()].last_used() > 0);
     }
 
     #[test]
@@ -197,11 +200,14 @@ mod tests {
         let total_usage = AtomicU64::new(0);
         let entry = StoredEntry::new(Entry::new([0u8], 1), 0);
         shard
-            .set_with_limit("expired".into(), entry, &total_usage, 1)
+            .set_with_limit(b"expired", entry, &total_usage, 1)
             .unwrap();
 
-        assert!(shard.get("expired").is_none());
-        assert_eq!(shard.inner.read().unwrap()["expired"].last_used(), 0);
+        assert!(shard.get(b"expired").is_none());
+        assert_eq!(
+            shard.inner.read().unwrap()[b"expired".as_slice()].last_used(),
+            0
+        );
         assert_eq!(shard.storage_usage(), 1);
         assert_eq!(total_usage.load(Ordering::Relaxed), 1);
     }
@@ -217,7 +223,7 @@ mod tests {
                 scope.spawn(|| {
                     let entry = StoredEntry::new(Entry::new([0u8; 4], 0), 1);
                     start.wait();
-                    shard.set_with_limit("a".into(), entry, &total_usage, 4)
+                    shard.set_with_limit(b"a", entry, &total_usage, 4)
                 })
             });
             writes.map(|write| write.join().unwrap())

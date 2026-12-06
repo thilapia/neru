@@ -58,10 +58,10 @@ mod tests {
             CancellationToken::new(),
         ));
         writer
-            .write_all(b"*3\r\n$3\r\nsEt\r\n$1\r\nk\r\n$3\r\n")
+            .write_all(b"*3\r\n$3\r\nsEt\r\n$2\r\n\x00\xff\r\n$3\r\n")
             .await?;
         writer
-            .write_all(b"a\x00\xff\r\n*2\r\n$3\r\nGET\r\n$1\r\nk\r\n")
+            .write_all(b"a\x00\xff\r\n*2\r\n$3\r\nGET\r\n$2\r\n\x00\xff\r\n")
             .await?;
 
         let mut replies = [0; b"+OK\r\n$3\r\na\x00\xff\r\n".len()];
@@ -72,7 +72,9 @@ mod tests {
         let (socket, _) = listener.accept().await?;
         let reader_handler =
             tokio::spawn(connection_handler(socket, store, CancellationToken::new()));
-        reader.write_all(b"*2\r\n$3\r\nGET\r\n$1\r\nk\r\n").await?;
+        reader
+            .write_all(b"*2\r\n$3\r\nGET\r\n$2\r\n\x00\xff\r\n")
+            .await?;
         let mut reply = [0; b"$3\r\na\x00\xff\r\n".len()];
 
         timeout(Duration::from_secs(3), reader.read_exact(&mut reply)).await??;

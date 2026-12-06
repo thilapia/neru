@@ -36,17 +36,17 @@ impl Store {
         })
     }
 
-    /// Stores an entry for the given key, replacing any existing entry.
+    /// Stores an entry for the given byte key, replacing any existing entry.
     ///
     /// Returns [`StoreError::MemoryLimitReached`] if the write exceeds the store's value byte
     /// limit.
-    pub fn set(&self, key: impl Into<String>, entry: Entry) -> Result<(), StoreError> {
-        let key = key.into();
+    pub fn set(&self, key: impl AsRef<[u8]>, entry: Entry) -> Result<(), StoreError> {
+        let key = key.as_ref();
         let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
 
         let stored_entry = StoredEntry::new(entry, now_ms);
 
-        self.shard_for_key(&key).set_with_limit(
+        self.shard_for_key(key).set_with_limit(
             key,
             stored_entry,
             &self.total_memory_usage,
@@ -57,12 +57,13 @@ impl Store {
     /// Returns the entry for `key` and marks it as accessed.
     ///
     /// Returns `None` if the key is missing or the entry has expired.
-    pub fn get(&self, key: &str) -> Option<Entry> {
+    pub fn get(&self, key: impl AsRef<[u8]>) -> Option<Entry> {
+        let key = key.as_ref();
         self.shard_for_key(key).get(key)
     }
 
     /// Finds the exact [Shard] for the given key.
-    fn shard_for_key(&self, key: &str) -> &Shard {
+    fn shard_for_key(&self, key: &[u8]) -> &Shard {
         let hash = self.shard_hasher.hash_one(key);
         let index = (hash % self.shards.len() as u64) as usize;
         &self.shards[index]
@@ -73,6 +74,21 @@ impl Store {
 mod tests {
     use super::*;
     use std::num::NonZeroUsize;
+
+    #[test]
+    fn byte_keys_preserve_raw_bytes_and_allow_empty_keys() {
+        let store = Store::new(NonZeroUsize::new(2).unwrap(), NonZeroU64::new(3).unwrap());
+        let key = [0, 255];
+        store.set(key, Entry::new([1u8], 0)).unwrap();
+        store.set(b"", Entry::new([2u8], 0)).unwrap();
+        store.set(vec![0u8, 254], Entry::new([3u8], 0)).unwrap();
+        store.set(key, Entry::new([4u8], 0)).unwrap();
+
+        assert_eq!(**store.get(key).unwrap().value(), [4]);
+        assert_eq!(**store.get("").unwrap().value(), [2]);
+        assert_eq!(**store.get([0, 254]).unwrap().value(), [3]);
+        assert!(store.get([255]).is_none());
+    }
 
     #[test]
     fn get_returns_only_live_entries() {
@@ -102,10 +118,10 @@ mod tests {
     fn keys_on_different_shards_share_the_store_limit() {
         let store = Store::new(NonZeroUsize::new(2).unwrap(), NonZeroU64::new(4).unwrap());
         let first_key = "first";
-        let first_shard = store.shard_for_key(first_key);
+        let first_shard = store.shard_for_key(first_key.as_bytes());
         let second_key = (0..128)
             .map(|index| format!("other-{index}"))
-            .find(|key| !std::ptr::eq(first_shard, store.shard_for_key(key)))
+            .find(|key| !std::ptr::eq(first_shard, store.shard_for_key(key.as_bytes())))
             .expect("expected a key on the other shard");
 
         store.set(first_key, Entry::new([1u8; 4], 0)).unwrap();

@@ -14,10 +14,6 @@ pub(super) fn execute(store: &Store, args: &[BytesFrame]) -> BytesFrame {
 }
 
 pub(super) fn set_value(store: &Store, key: &[u8], value: &[u8], expires_at: u64) -> BytesFrame {
-    let Ok(key) = std::str::from_utf8(key) else {
-        return Error("ERR key must be valid UTF-8".into());
-    };
-
     match store.set(key, Entry::new(value, expires_at)) {
         Ok(()) => SimpleString(Bytes::from_static(b"OK")),
         Err(StoreError::MemoryLimitReached) => {
