@@ -6,14 +6,14 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
-/// An in-memory key-value store with expiring entries and a shared value byte limit.
+/// An in-memory key-value store with expiring entries and a shared key and value byte limit.
 ///
 /// Keys are routed to shards so reads and writes on different shards can proceed concurrently.
 pub struct Store {
-    /// Maximum number of value bytes across all shards.
+    /// Maximum number of key and value bytes across all shards.
     maximum_memory_limit: NonZeroU64,
 
-    /// Total value bytes accounted for, including reservations for pending writes.
+    /// Total key and value bytes accounted for, including reservations for pending writes.
     total_memory_usage: AtomicU64,
 
     /// Shards indexed by the key's hash.
@@ -38,7 +38,7 @@ impl Store {
 
     /// Stores an entry for the given byte key, replacing any existing entry.
     ///
-    /// Returns [`StoreError::MemoryLimitReached`] if the write exceeds the store's value byte
+    /// Returns [`StoreError::MemoryLimitReached`] if the write exceeds the store's key and value byte
     /// limit.
     pub fn set(&self, key: impl AsRef<[u8]>, entry: Entry) -> Result<(), StoreError> {
         let key = key.as_ref();
@@ -77,7 +77,7 @@ mod tests {
 
     #[test]
     fn byte_keys_preserve_raw_bytes_and_allow_empty_keys() {
-        let store = Store::new(NonZeroUsize::new(2).unwrap(), NonZeroU64::new(3).unwrap());
+        let store = Store::new(NonZeroUsize::new(2).unwrap(), NonZeroU64::new(7).unwrap());
         let key = [0, 255];
         store.set(key, Entry::new([1u8], 0)).unwrap();
         store.set(b"", Entry::new([2u8], 0)).unwrap();
@@ -92,7 +92,7 @@ mod tests {
 
     #[test]
     fn get_returns_only_live_entries() {
-        let store = Store::new(NonZeroUsize::new(2).unwrap(), NonZeroU64::new(2).unwrap());
+        let store = Store::new(NonZeroUsize::new(2).unwrap(), NonZeroU64::new(13).unwrap());
         store.set("live", Entry::new([1u8], 0)).unwrap();
         store.set("expired", Entry::new([2u8], 1)).unwrap();
 
@@ -103,7 +103,7 @@ mod tests {
 
     #[test]
     fn replacing_an_expired_entry_makes_the_key_readable_again() {
-        let store = Store::new(NonZeroUsize::new(2).unwrap(), NonZeroU64::new(2).unwrap());
+        let store = Store::new(NonZeroUsize::new(2).unwrap(), NonZeroU64::new(5).unwrap());
         store.set("key", Entry::new([1u8], 1)).unwrap();
         assert!(store.get("key").is_none());
 
@@ -116,11 +116,11 @@ mod tests {
 
     #[test]
     fn keys_on_different_shards_share_the_store_limit() {
-        let store = Store::new(NonZeroUsize::new(2).unwrap(), NonZeroU64::new(4).unwrap());
+        let store = Store::new(NonZeroUsize::new(2).unwrap(), NonZeroU64::new(18).unwrap());
         let first_key = "first";
         let first_shard = store.shard_for_key(first_key.as_bytes());
         let second_key = (0..128)
-            .map(|index| format!("other-{index}"))
+            .map(|index| format!("other-{index:03}"))
             .find(|key| !std::ptr::eq(first_shard, store.shard_for_key(key.as_bytes())))
             .expect("expected a key on the other shard");
 
@@ -142,7 +142,7 @@ mod tests {
 
     #[test]
     fn rejected_replacement_preserves_the_previous_entry() {
-        let store = Store::new(NonZeroUsize::new(2).unwrap(), NonZeroU64::new(2).unwrap());
+        let store = Store::new(NonZeroUsize::new(2).unwrap(), NonZeroU64::new(5).unwrap());
         store.set("key", Entry::new([1u8], u64::MAX)).unwrap();
         assert!(matches!(
             store.set("key", Entry::new([2u8; 3], 0)),
@@ -154,7 +154,7 @@ mod tests {
         assert_eq!(entry.expires_at(), u64::MAX);
 
         store
-            .set("other", Entry::new([3u8], 0))
+            .set("", Entry::new([3u8], 0))
             .expect("the rejected replacement should leave one byte available");
     }
 }
