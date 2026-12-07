@@ -36,6 +36,7 @@ In another terminal, with `redis-cli` installed:
 redis-cli -2 PING
 redis-cli -2 SET greeting hello
 redis-cli -2 GET greeting
+redis-cli -2 SET flash hello PX 1500
 redis-cli -2 SETEX session 60 active
 redis-cli -2 DEL greeting session
 ```
@@ -51,6 +52,7 @@ active replies time to finish.
 | `PING [message]`          | Returns `PONG` or echoes the message.              |
 | `GET key`                 | Reads a live value or returns nil.                 |
 | `SET key value`           | Writes a value and clears any existing expiration. |
+| `SET key value PX milliseconds` | Writes a value with a TTL in milliseconds. |
 | `SETEX key seconds value` | Writes a value with a TTL in whole seconds.        |
 | `DEL key [key ...]`       | Deletes keys and returns the number of live keys removed. |
 

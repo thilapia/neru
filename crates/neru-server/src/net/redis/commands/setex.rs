@@ -1,4 +1,4 @@
-use super::set::set_value;
+use super::set::set_with_ttl;
 use neru_store::Store;
 use redis_protocol::resp2::types::{
     BytesFrame,
@@ -10,28 +10,14 @@ pub(super) fn execute(store: &Store, args: &[BytesFrame]) -> BytesFrame {
         return Error("ERR wrong number or type of arguments for 'setex' command".into());
     };
 
-    let Some(seconds) = std::str::from_utf8(seconds)
-        .ok()
-        .filter(|text| {
-            let digits = text.strip_prefix('-').unwrap_or(text);
-            *text == "0" || (!text.starts_with('+') && !digits.starts_with('0'))
-        })
-        .and_then(|text| text.parse::<i64>().ok())
-    else {
-        return Error("ERR value is not an integer or out of range".into());
-    };
-
-    let now_ms = chrono::Utc::now().timestamp_millis().max(0);
-
-    let Some(expires_at) = seconds
-        .checked_mul(1000)
-        .filter(|milliseconds| *milliseconds > 0)
-        .and_then(|milliseconds| now_ms.checked_add(milliseconds))
-    else {
-        return Error("ERR invalid expire time in 'setex' command".into());
-    };
-
-    set_value(store, key, value, expires_at as u64)
+    set_with_ttl(
+        store,
+        key,
+        value,
+        seconds,
+        1000,
+        "ERR invalid expire time in 'setex' command",
+    )
 }
 
 #[cfg(test)]
