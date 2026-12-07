@@ -37,6 +37,7 @@ redis-cli -2 PING
 redis-cli -2 SET greeting hello
 redis-cli -2 GET greeting
 redis-cli -2 SETEX session 60 active
+redis-cli -2 DEL greeting session
 ```
 
 The server listens on `0.0.0.0:6379` with 16 shards and a 64 MiB budget for stored key and value bytes. It currently has
@@ -51,17 +52,18 @@ active replies time to finish.
 | `GET key`                 | Reads a live value or returns nil.                 |
 | `SET key value`           | Writes a value and clears any existing expiration. |
 | `SETEX key seconds value` | Writes a value with a TTL in whole seconds.        |
+| `DEL key [key ...]`       | Deletes keys and returns the number of live keys removed. |
 
 The server handles pipelined RESP2 commands. Client support depends on whether the client can use RESP2 and stick to the
-commands above. RESP3, persistence, replication, clustering, and transactions are absent at this stage. Restarting the
-server clears the data.
+commands above. Other connections can interleave operations between keys in a multi-key `DEL`. RESP3, persistence,
+replication, clustering, and transactions are absent at this stage. Restarting the server clears the data.
 
-Expired entries stop appearing in reads, but their bytes remain charged until the key is overwritten. The byte budget
+Expired entries stop appearing in reads. Overwriting or deleting the key reclaims those bytes. The byte budget
 covers key and value payloads. Hash-map overhead, entry metadata, and network buffers sit outside that budget.
 
 ## Embed the store
 
-[`neru-store`](crates/neru-store) exposes synchronous `Store::get` and `Store::set` methods over binary keys. It has no
+[`neru-store`](crates/neru-store) exposes synchronous `Store::get`, `Store::set`, and `Store::del` methods over binary keys. It has no
 dependency on Tokio or the network server, so a Rust application can use it in-process today. [
 `neru-server`](crates/neru-server) is the standalone TCP adapter for that same core.
 

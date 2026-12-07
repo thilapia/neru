@@ -120,6 +120,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn del_counts_only_live_keys_and_validates_before_mutating() -> color_eyre::Result<()> {
+        use neru_store::Entry;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let mut client = TcpStream::connect(listener.local_addr()?).await?;
+        let (socket, _) = listener.accept().await?;
+        let store = Store::new(NonZeroUsize::new(4).unwrap(), NonZeroU64::new(32).unwrap());
+        store.set(b"\x00\xff", Entry::new([1], 0))?;
+        store.set(b"", Entry::new([2], u64::MAX))?;
+        store.set(b"expired", Entry::new([3], 1))?;
+        store.set(b"solo", Entry::new([4], 0))?;
+        let handler = tokio::spawn(connection_handler(socket, store, CancellationToken::new()));
+
+        client
+            .write_all(
+                b"*1\r\n$3\r\nDEL\r\n\
+                  *3\r\n$3\r\nDEL\r\n$2\r\n\x00\xff\r\n:1\r\n\
+                  *6\r\n$3\r\ndEl\r\n$2\r\n\x00\xff\r\n$0\r\n\r\n$2\r\n\x00\xff\r\n$7\r\nexpired\r\n$7\r\nmissing\r\n\
+                  *2\r\n$3\r\nDEL\r\n$4\r\nsolo\r\n\
+                  *2\r\n$3\r\nDEL\r\n$0\r\n\r\n\
+                  *2\r\n$3\r\nGET\r\n$2\r\n\x00\xff\r\n",
+            )
+            .await?;
+        client.shutdown().await?;
+
+        let mut replies = Vec::new();
+        timeout(Duration::from_secs(3), client.read_to_end(&mut replies)).await??;
+        assert_eq!(
+            replies,
+            b"-ERR wrong number or type of arguments for 'del' command\r\n\
+              -ERR wrong number or type of arguments for 'del' command\r\n\
+              :2\r\n:1\r\n:0\r\n$-1\r\n",
+        );
+
+        timeout(Duration::from_secs(3), handler).await???;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn pipelined_commands_run_in_order_and_share_the_store() -> color_eyre::Result<()> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;

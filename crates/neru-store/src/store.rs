@@ -62,6 +62,14 @@ impl Store {
         self.shard_for_key(key).get(key)
     }
 
+    /// Removes a key and releases its bytes from the store budget.
+    ///
+    /// Returns `true` if the key was live. Missing and expired keys return `false`.
+    pub fn del(&self, key: impl AsRef<[u8]>) -> bool {
+        let key = key.as_ref();
+        self.shard_for_key(key).del(key, &self.total_memory_usage)
+    }
+
     /// Finds the exact [Shard] for the given key.
     fn shard_for_key(&self, key: &[u8]) -> &Shard {
         let hash = self.shard_hasher.hash_one(key);
@@ -88,6 +96,22 @@ mod tests {
         assert_eq!(**store.get("").unwrap().value(), [2]);
         assert_eq!(**store.get([0, 254]).unwrap().value(), [3]);
         assert!(store.get([255]).is_none());
+    }
+
+    #[test]
+    fn del_reclaims_live_and_expired_bytes_and_keeps_held_reads_valid() {
+        let store = Store::new(NonZeroUsize::new(2).unwrap(), NonZeroU64::new(7).unwrap());
+        store.set([0, 255], Entry::new([1u8; 2], 0)).unwrap();
+        store.set("old", Entry::new([], 1)).unwrap();
+        let held_entry = store.get([0, 255]).unwrap();
+
+        assert!(store.del([0, 255]));
+        assert!(!store.del([0, 255]));
+        assert!(!store.del("old"));
+        assert!(store.get([0, 255]).is_none());
+        assert_eq!(**held_entry.value(), [1, 1]);
+        assert!(store.shards.iter().all(|shard| shard.storage_usage() == 0));
+        store.set("new", Entry::new([2u8; 4], 0)).unwrap();
     }
 
     #[test]

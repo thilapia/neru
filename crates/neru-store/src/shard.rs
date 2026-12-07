@@ -1,8 +1,8 @@
 use crate::entry::StoredEntry;
 use crate::{Entry, StoreError};
 use std::collections::HashMap;
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{RwLock, RwLockWriteGuard};
 
 /// A shard is where the key-value pairs lives.
 ///
@@ -36,20 +36,7 @@ impl Shard {
         limit: u64,
     ) -> Result<(), StoreError> {
         let value_len = stored_entry.entry().value().len() as u64;
-        let mut entries = self.inner.write().unwrap_or_else(|err| {
-            let entries = err.into_inner();
-            let usage = entries
-                .iter()
-                .map(|(key, stored_entry)| {
-                    key.len() as u64 + stored_entry.entry().value().len() as u64
-                })
-                .sum();
-
-            self.storage_usage.store(usage, Ordering::Relaxed);
-            self.inner.clear_poison();
-
-            entries
-        });
+        let mut entries = self.write_entries();
 
         let existing = entries.get_mut(key);
         let old_len = existing
@@ -90,6 +77,29 @@ impl Shard {
         Ok(())
     }
 
+    /// Removes the entry and releases its byte budget, returning whether it was live.
+    pub fn del(&self, key: &[u8], total_usage: &AtomicU64) -> bool {
+        let mut entries = self.write_entries();
+        let Some((stored_key, stored_entry)) = entries.remove_entry(key) else {
+            return false;
+        };
+
+        let entry = stored_entry.entry();
+        let expires_at = entry.expires_at();
+        let was_live =
+            expires_at == 0 || (chrono::Utc::now().timestamp_millis().max(0) as u64) < expires_at;
+        let freed = stored_key.len() as u64 + entry.value().len() as u64;
+        if freed != 0 {
+            self.storage_usage.fetch_sub(freed, Ordering::Relaxed);
+            total_usage.fetch_sub(freed, Ordering::Relaxed);
+        }
+
+        // Release the lock before dropping the owned key and value.
+        drop(entries);
+
+        was_live
+    }
+
     /// Retrieves a live [Entry] and updates its last-used timestamp.
     pub fn get(&self, key: &[u8]) -> Option<Entry> {
         let entries = self.inner.read().unwrap_or_else(|err| err.into_inner());
@@ -110,6 +120,23 @@ impl Shard {
     /// Retrieves the amount in bytes of the data stored in this shard.
     pub fn storage_usage(&self) -> u64 {
         self.storage_usage.load(Ordering::Relaxed)
+    }
+
+    fn write_entries(&self) -> RwLockWriteGuard<'_, HashMap<Box<[u8]>, StoredEntry>> {
+        self.inner.write().unwrap_or_else(|err| {
+            let entries = err.into_inner();
+            let usage = entries
+                .iter()
+                .map(|(key, stored_entry)| {
+                    key.len() as u64 + stored_entry.entry().value().len() as u64
+                })
+                .sum();
+
+            self.storage_usage.store(usage, Ordering::Relaxed);
+            self.inner.clear_poison();
+
+            entries
+        })
     }
 }
 

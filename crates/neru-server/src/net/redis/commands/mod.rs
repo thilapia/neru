@@ -1,3 +1,4 @@
+mod del;
 mod get;
 mod ping;
 mod set;
@@ -23,6 +24,7 @@ pub(super) fn execute(store: &Store, frame: BytesFrame) -> BytesFrame {
         name if name.eq_ignore_ascii_case(b"GET") => get::execute(store, args),
         name if name.eq_ignore_ascii_case(b"SET") => set::execute(store, args),
         name if name.eq_ignore_ascii_case(b"SETEX") => setex::execute(store, args),
+        name if name.eq_ignore_ascii_case(b"DEL") => del::execute(store, args),
         _ => Error("ERR unknown command".into()),
     }
 }
