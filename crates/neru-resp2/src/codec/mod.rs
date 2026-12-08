@@ -1,3 +1,4 @@
+mod array;
 mod decoder;
 mod error;
 

@@ -52,6 +52,11 @@ impl<'a> Array<'a> {
             len,
         }
     }
+
+    /// Returns the encoded children and their direct element count.
+    pub(crate) fn into_parts(self) -> (&'a [u8], usize) {
+        (self.encoded_children, self.len)
+    }
 }
 
 #[cfg(test)]
