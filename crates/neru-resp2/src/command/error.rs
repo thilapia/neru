@@ -14,4 +14,7 @@ pub enum CommandError {
 
     #[error("wrong number or type of arguments")]
     InvalidArguments,
+
+    #[error("syntax error")]
+    Syntax,
 }

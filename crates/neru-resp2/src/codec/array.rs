@@ -15,6 +15,13 @@ pub struct ArrayChildren<'decoder, 'input> {
     count: usize,
 }
 
+impl<'input> ArrayChildren<'_, 'input> {
+    /// Returns the remaining encoded children and their count.
+    pub(crate) fn remaining_parts(&self) -> (&'input [u8], usize) {
+        (self.remaining, self.count)
+    }
+}
+
 impl Decoder {
     /// Iterates over direct children while borrowing their payloads from the input.
     pub fn children<'input>(&self, array: Array<'input>) -> ArrayChildren<'_, 'input> {

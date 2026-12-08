@@ -1,29 +1,31 @@
+mod connection;
+mod error;
+mod generic;
+mod string;
+
+pub use connection::ConnectionCommand;
+pub use error::CommandError;
+pub use generic::{GenericCommand, Keys};
+pub use string::StringCommand;
+
 use crate::Frame;
 use crate::codec::Decoder;
-use crate::command::error::CommandError;
-
-mod error;
 
 /// A command whose arguments borrow from the request bytes.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command<'a> {
-    /// Reads the value for a key.
-    Get {
-        /// The binary lookup key.
-        key: &'a [u8],
-    },
+    /// A connection command.
+    Connection(ConnectionCommand<'a>),
 
-    /// Stores a value under a key.
-    Set {
-        /// The binary storage key.
-        key: &'a [u8],
+    /// A generic key command.
+    Generic(GenericCommand<'a>),
 
-        /// The binary value to store.
-        value: &'a [u8],
-    },
+    /// A string command.
+    String(StringCommand<'a>),
 }
 
 impl<'a> Command<'a> {
+    /// Decodes a supported command from a validated RESP2 frame.
     pub fn decode(decoder: &Decoder, frame: Frame<'a>) -> Result<Self, CommandError> {
         let Frame::Array(Some(array)) = frame else {
             return Err(CommandError::ExpectedArray);
@@ -34,25 +36,26 @@ impl<'a> Command<'a> {
             return Err(CommandError::ExpectedCommandName);
         };
 
-        if name.eq_ignore_ascii_case(b"GET") {
-            return match (args.next(), args.next()) {
-                (Some(Frame::BulkString(Some(key))), None) => Ok(Command::Get { key }),
-                _ => Err(CommandError::InvalidArguments),
-            };
+        match name {
+            name if name.eq_ignore_ascii_case(b"PING") => {
+                ConnectionCommand::ping(args).map(Self::Connection)
+            }
+            name if name.eq_ignore_ascii_case(b"DEL") => {
+                GenericCommand::del(args).map(Self::Generic)
+            }
+            name if name.eq_ignore_ascii_case(b"EXPIRE") => {
+                GenericCommand::expire(args).map(Self::Generic)
+            }
+            name if name.eq_ignore_ascii_case(b"TTL") => {
+                GenericCommand::ttl(args).map(Self::Generic)
+            }
+            name if name.eq_ignore_ascii_case(b"GET") => StringCommand::get(args).map(Self::String),
+            name if name.eq_ignore_ascii_case(b"SET") => StringCommand::set(args).map(Self::String),
+            name if name.eq_ignore_ascii_case(b"SETEX") => {
+                StringCommand::setex(args).map(Self::String)
+            }
+            _ => Err(CommandError::UnknownCommand),
         }
-
-        if name.eq_ignore_ascii_case(b"SET") {
-            return match (args.next(), args.next(), args.next()) {
-                (
-                    Some(Frame::BulkString(Some(key))),
-                    Some(Frame::BulkString(Some(value))),
-                    None,
-                ) => Ok(Command::Set { key, value }),
-                _ => Err(CommandError::InvalidArguments),
-            };
-        }
-
-        Err(CommandError::UnknownCommand)
     }
 }
 
@@ -62,12 +65,83 @@ mod tests {
     use std::num::NonZeroUsize;
 
     #[test]
+    fn decodes_the_original_servers_command_forms() {
+        let decoder = Decoder::new(NonZeroUsize::new(128).unwrap());
+
+        for input in [
+            b"*1\r\n$4\r\nPING\r\n".as_slice(),
+            b"*2\r\n$4\r\nPING\r\n$0\r\n\r\n",
+            b"*2\r\n$3\r\nGET\r\n$1\r\nk\r\n",
+            b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n",
+            b"*5\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n$2\r\npX\r\n$2\r\n50\r\n",
+            b"*4\r\n$5\r\nSETEX\r\n$1\r\nk\r\n$1\r\n1\r\n$1\r\nv\r\n",
+            b"*3\r\n$3\r\nDEL\r\n$1\r\nk\r\n$1\r\nk\r\n",
+            b"*3\r\n$6\r\nEXPIRE\r\n$1\r\nk\r\n$2\r\n-1\r\n",
+            b"*2\r\n$3\r\nTTL\r\n$1\r\nk\r\n",
+        ] {
+            let (frame, _) = decoder.peek(input).unwrap().unwrap();
+            assert!(Command::decode(&decoder, frame).is_ok(), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn del_preserves_key_order_and_borrows_binary_keys() {
+        let decoder = Decoder::new(NonZeroUsize::new(64).unwrap());
+        let input = b"*4\r\n$3\r\nDEL\r\n$2\r\n\x00\xff\r\n$0\r\n\r\n$2\r\n\x00\xff\r\n";
+        let (frame, _) = decoder.peek(input).unwrap().unwrap();
+        let Command::Generic(GenericCommand::Del { keys }) =
+            Command::decode(&decoder, frame).unwrap()
+        else {
+            panic!("expected DEL");
+        };
+
+        let mut keys = keys.iter(&decoder);
+        let first = keys.next().unwrap();
+        assert_eq!(first, b"\x00\xff");
+        assert_eq!(first.as_ptr(), input[17..].as_ptr());
+        assert_eq!(keys.next(), Some(b"".as_slice()));
+        assert_eq!(keys.next(), Some(b"\x00\xff".as_slice()));
+        assert!(keys.next().is_none());
+    }
+
+    #[test]
+    fn rejects_command_forms_the_original_server_does_not_support() {
+        let decoder = Decoder::new(NonZeroUsize::new(128).unwrap());
+        let decode = |input: &'static [u8]| {
+            let (frame, _) = decoder.peek(input).unwrap().unwrap();
+            Command::decode(&decoder, frame)
+        };
+
+        assert!(matches!(
+            decode(b"*4\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n$2\r\nNX\r\n"),
+            Err(CommandError::Syntax)
+        ));
+        for input in [
+            b"*1\r\n$3\r\nDEL\r\n".as_slice(),
+            b"*3\r\n$3\r\nDEL\r\n$1\r\nk\r\n:1\r\n",
+            b"*4\r\n$6\r\nEXPIRE\r\n$1\r\nk\r\n$1\r\n1\r\n$2\r\nNX\r\n",
+            b"*2\r\n$4\r\nPING\r\n$-1\r\n",
+        ] {
+            assert!(matches!(decode(input), Err(CommandError::InvalidArguments)));
+        }
+        assert!(matches!(
+            decode(b"*1\r\n$4\r\nECHO\r\n"),
+            Err(CommandError::UnknownCommand)
+        ));
+    }
+
+    #[test]
     fn decode_set_borrows_binary_key_and_value() {
         let decoder = Decoder::new(NonZeroUsize::new(64).unwrap());
         let input = b"*3\r\n$3\r\nsEt\r\n$2\r\n\x00\xff\r\n$3\r\na\r\n\r\n";
         let (frame, _) = decoder.peek(input).unwrap().unwrap();
 
-        let Command::Set { key, value } = Command::decode(&decoder, frame).unwrap() else {
+        let Command::String(StringCommand::Set {
+            key,
+            value,
+            px: None,
+        }) = Command::decode(&decoder, frame).unwrap()
+        else {
             panic!("expected SET");
         };
 
@@ -87,7 +161,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             Command::decode(&decoder, frame).unwrap(),
-            Command::Get { key: b"" }
+            Command::String(StringCommand::Get { key: b"" })
         );
 
         for input in [
