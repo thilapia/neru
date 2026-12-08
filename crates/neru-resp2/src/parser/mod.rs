@@ -39,7 +39,7 @@ impl Parser {
     ///
     /// # Panics
     ///
-    /// Bulk string and array parsing is currently unimplemented.
+    /// Array parsing is currently unimplemented.
     pub(crate) fn parse<'a>(
         &self,
         input: &'a [u8],
@@ -70,7 +70,30 @@ impl Parser {
                 let value = Self::parse_integer(line)?;
                 Ok(Some((Frame::Integer(value), consumed + 1)))
             }
-            b'$' | b'*' => todo!("parse integer, bulk string, and array frames"),
+            b'$' => {
+                let Some((header, header_len)) = self.read_line(body)? else {
+                    return Ok(None);
+                };
+
+                if header == b"-1" {
+                    return Ok(Some((Frame::BulkString(None), 1 + header_len)));
+                }
+
+                let len = Self::parse_length(header)?;
+                let Some((payload, tail)) = body[header_len..].split_at_checked(len) else {
+                    return Ok(None);
+                };
+
+                match tail {
+                    [b'\r', b'\n', ..] => {
+                        let consumed = 1 + header_len + len + 2;
+                        Ok(Some((Frame::BulkString(Some(payload)), consumed)))
+                    }
+                    [] | [b'\r'] => Ok(None),
+                    _ => Err(ParseError::InvalidTerminator),
+                }
+            }
+            b'*' => todo!("parse integer, bulk string, and array frames"),
             _ => Err(ParseError::InvalidType(marker)),
         }
     }
@@ -122,6 +145,30 @@ impl Parser {
         } else {
             value.checked_neg().ok_or(ParseError::InvalidInteger)
         }
+    }
+
+    /// Decodes an unsigned ASCII decimal length as a `usize`.
+    ///
+    /// Returns `InvalidLength` for empty input, non-digit bytes, or overflow.
+    fn parse_length(input: &[u8]) -> Result<usize, ParseError> {
+        if input.is_empty() {
+            return Err(ParseError::InvalidLength);
+        }
+
+        let mut len = 0_usize;
+        for &byte in input {
+            let digit = byte.wrapping_sub(b'0');
+            if digit > 9 {
+                return Err(ParseError::InvalidLength);
+            }
+
+            len = len
+                .checked_mul(10)
+                .and_then(|len| len.checked_add(usize::from(digit)))
+                .ok_or(ParseError::InvalidLength)?;
+        }
+
+        Ok(len)
     }
 }
 
@@ -225,6 +272,77 @@ mod tests {
             parser.parse(b":42\n"),
             Err(ParseError::InvalidTerminator)
         ));
+    }
+
+    #[test]
+    fn parse_borrows_binary_bulk_payload_and_leaves_the_next_frame() {
+        let parser = Parser::new();
+        let input = b"$4\r\n\x00\r\n\xff\r\n+OK\r\n";
+
+        let (Frame::BulkString(Some(payload)), consumed) = parser.parse(input).unwrap().unwrap()
+        else {
+            panic!("expected a bulk string");
+        };
+        assert_eq!(payload, b"\x00\r\n\xff");
+        assert_eq!(payload.as_ptr(), input[4..].as_ptr());
+        assert_eq!(consumed, 10);
+        assert_eq!(&input[consumed..], b"+OK\r\n");
+    }
+
+    #[test]
+    fn parse_distinguishes_null_and_empty_bulk_strings() {
+        let parser = Parser::new();
+        let input = b"$-1\r\n$0\r\n\r\n";
+
+        assert!(matches!(
+            parser.parse(input),
+            Ok(Some((Frame::BulkString(None), 5)))
+        ));
+        assert!(matches!(
+            parser.parse(&input[5..]),
+            Ok(Some((Frame::BulkString(Some(b"")), 6)))
+        ));
+    }
+
+    #[test]
+    fn parse_waits_for_the_bulk_header_payload_and_terminator() {
+        let parser = Parser::new();
+        let input = b"$4\r\na\r\nb\r\n";
+
+        for end in 0..input.len() {
+            let prefix = &input[..end];
+            assert!(parser.parse(prefix).unwrap().is_none(), "{prefix:?}");
+        }
+    }
+
+    #[test]
+    fn parse_rejects_invalid_or_overflowing_bulk_lengths() {
+        let parser = Parser::new();
+
+        for input in [
+            b"$\r\n".as_slice(),
+            b"$-2\r\n",
+            b"$+1\r\n",
+            b"$1x\r\n",
+            b"$340282366920938463463374607431768211456\r\n",
+        ] {
+            assert!(
+                matches!(parser.parse(input), Err(ParseError::InvalidLength)),
+                "{input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_rejects_invalid_bulk_terminators() {
+        let parser = Parser::new();
+
+        for input in [b"$1\n".as_slice(), b"$1\r\nx\n", b"$1\r\nx\rX"] {
+            assert!(
+                matches!(parser.parse(input), Err(ParseError::InvalidTerminator)),
+                "{input:?}"
+            );
+        }
     }
 
     #[test]

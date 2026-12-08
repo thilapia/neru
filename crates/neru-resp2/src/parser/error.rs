@@ -10,4 +10,7 @@ pub enum ParseError {
 
     #[error("the received integer is invalid")]
     InvalidInteger,
+
+    #[error("the received length is invalid")]
+    InvalidLength,
 }
