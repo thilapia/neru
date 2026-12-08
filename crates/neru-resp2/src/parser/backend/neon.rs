@@ -1,6 +1,7 @@
 use super::{Backend, scalar_search};
 use core::arch::aarch64::{vceqq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8, vorrq_u8};
 
+/// Finds the first CR or LF in 16-byte NEON blocks, with a scalar tail.
 pub(crate) struct NeonBackend {
     _checked: (),
 }
