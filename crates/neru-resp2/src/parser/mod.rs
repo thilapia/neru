@@ -53,7 +53,15 @@ impl Parser {
 
                 Ok(Some((frame, consumed + 1)))
             }
-            b':' | b'$' | b'*' => todo!("parse integer, bulk string, and array frames"),
+            b':' => {
+                let Some((line, consumed)) = self.read_line(body)? else {
+                    return Ok(None);
+                };
+
+                let value = Self::parse_integer(line)?;
+                Ok(Some((Frame::Integer(value), consumed + 1)))
+            }
+            b'$' | b'*' => todo!("parse integer, bulk string, and array frames"),
             _ => Err(ParseError::InvalidType(marker)),
         }
     }
@@ -67,6 +75,37 @@ impl Parser {
             [b'\r', b'\n', ..] => Ok(Some((&input[..index], index + 2))),
             [b'\r'] => Ok(None),
             _ => Err(ParseError::InvalidTerminator),
+        }
+    }
+
+    fn parse_integer(input: &[u8]) -> Result<i64, ParseError> {
+        let (negative, digits) = match input {
+            [b'-', digits @ ..] => (true, digits),
+            [b'+', digits @ ..] => (false, digits),
+            digits => (false, digits),
+        };
+
+        if digits.is_empty() {
+            return Err(ParseError::InvalidInteger);
+        }
+
+        let mut value = 0_i64;
+        for &byte in digits {
+            let digit = byte.wrapping_sub(b'0');
+            if digit > 9 {
+                return Err(ParseError::InvalidInteger);
+            }
+
+            value = value
+                .checked_mul(10)
+                .and_then(|value| value.checked_sub(i64::from(digit)))
+                .ok_or(ParseError::InvalidInteger)?;
+        }
+
+        if negative {
+            Ok(value)
+        } else {
+            value.checked_neg().ok_or(ParseError::InvalidInteger)
         }
     }
 }
@@ -118,6 +157,59 @@ mod tests {
                 "{input:?}"
             );
         }
+    }
+
+    #[test]
+    fn parse_reads_pipelined_integers_within_the_i64_range() {
+        let parser = Parser::new();
+        let mut input =
+            b":0\r\n:+42\r\n:-7\r\n:9223372036854775807\r\n:-9223372036854775808\r\n".as_slice();
+
+        for (expected, expected_bytes) in [(0, 4), (42, 6), (-7, 5), (i64::MAX, 22), (i64::MIN, 23)]
+        {
+            let (Frame::Integer(value), consumed) = parser.parse(input).unwrap().unwrap() else {
+                panic!("expected an integer");
+            };
+            assert_eq!(value, expected);
+            assert_eq!(consumed, expected_bytes);
+            input = &input[consumed..];
+        }
+        assert!(input.is_empty());
+    }
+
+    #[test]
+    fn parse_rejects_malformed_and_out_of_range_integers() {
+        let parser = Parser::new();
+
+        for input in [
+            b":\r\n".as_slice(),
+            b":+\r\n",
+            b":-\r\n",
+            b":1a\r\n",
+            b":\xff\r\n",
+            b":9223372036854775808\r\n",
+            b":-9223372036854775809\r\n",
+        ] {
+            assert!(
+                matches!(parser.parse(input), Err(ParseError::InvalidInteger)),
+                "{input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_waits_for_a_complete_integer_line() {
+        let parser = Parser::new();
+        let input = b":-42\r\n";
+
+        for end in 0..input.len() {
+            let prefix = &input[..end];
+            assert!(parser.parse(prefix).unwrap().is_none(), "{prefix:?}");
+        }
+        assert!(matches!(
+            parser.parse(b":42\n"),
+            Err(ParseError::InvalidTerminator)
+        ));
     }
 
     #[test]

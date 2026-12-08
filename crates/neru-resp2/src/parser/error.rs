@@ -6,5 +6,8 @@ pub enum ParseError {
     InvalidTerminator,
 
     #[error("invalid operation type: {0}")]
-    InvalidType(u8)
+    InvalidType(u8),
+
+    #[error("the received integer is invalid")]
+    InvalidInteger
 }
