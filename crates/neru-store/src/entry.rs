@@ -63,6 +63,10 @@ impl StoredEntry {
         &self.entry
     }
 
+    pub fn set_expiration(&mut self, expires_at: u64) {
+        self.entry.expires_at = expires_at;
+    }
+
     pub fn last_used(&self) -> u64 {
         self.last_used.load(Ordering::Relaxed)
     }

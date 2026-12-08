@@ -34,14 +34,7 @@ pub(super) fn set_with_ttl(
     millis_per_unit: i64,
     invalid_expiry: &'static str,
 ) -> BytesFrame {
-    let Some(ttl) = std::str::from_utf8(ttl)
-        .ok()
-        .filter(|text| {
-            let digits = text.strip_prefix('-').unwrap_or(text);
-            *text == "0" || (!text.starts_with('+') && !digits.starts_with('0'))
-        })
-        .and_then(|text| text.parse::<i64>().ok())
-    else {
+    let Some(ttl) = super::parse_integer(ttl) else {
         return Error("ERR value is not an integer or out of range".into());
     };
 

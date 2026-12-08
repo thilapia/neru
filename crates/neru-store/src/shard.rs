@@ -1,5 +1,5 @@
 use crate::entry::StoredEntry;
-use crate::{Entry, StoreError};
+use crate::{Entry, StoreError, Ttl};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{RwLock, RwLockWriteGuard};
@@ -98,6 +98,38 @@ impl Shard {
         drop(entries);
 
         was_live
+    }
+
+    pub fn expire_at(&self, key: &[u8], expires_at: u64) -> bool {
+        let mut entries = self.write_entries();
+        let Some(entry) = entries.get_mut(key) else {
+            return false;
+        };
+        let previous = entry.entry().expires_at();
+        if previous != 0 && (chrono::Utc::now().timestamp_millis().max(0) as u64) >= previous {
+            return false;
+        }
+
+        entry.set_expiration(expires_at);
+        true
+    }
+
+    pub fn ttl(&self, key: &[u8]) -> Ttl {
+        let entries = self.inner.read().unwrap_or_else(|err| err.into_inner());
+        let Some(entry) = entries.get(key) else {
+            return Ttl::Missing;
+        };
+        let expires_at = entry.entry().expires_at();
+        if expires_at == 0 {
+            return Ttl::Persistent;
+        }
+
+        let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+        if expires_at <= now_ms {
+            Ttl::Missing
+        } else {
+            Ttl::RemainingMillis(expires_at - now_ms)
+        }
     }
 
     /// Retrieves a live [Entry] and updates its last-used timestamp.

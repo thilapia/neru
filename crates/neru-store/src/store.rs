@@ -6,6 +6,14 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
+/// The remaining lifetime of a key at the time of a lookup.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Ttl {
+    Missing,
+    Persistent,
+    RemainingMillis(u64),
+}
+
 /// An in-memory key-value store with expiring entries and a shared key and value byte limit.
 ///
 /// Keys are routed to shards so reads and writes on different shards can proceed concurrently.
@@ -68,6 +76,20 @@ impl Store {
     pub fn del(&self, key: impl AsRef<[u8]>) -> bool {
         let key = key.as_ref();
         self.shard_for_key(key).del(key, &self.total_memory_usage)
+    }
+
+    /// Updates the Unix-millisecond deadline of a live key.
+    ///
+    /// Returns false for a missing or expired key.
+    pub fn expire_at(&self, key: impl AsRef<[u8]>, expires_at: NonZeroU64) -> bool {
+        let key = key.as_ref();
+        self.shard_for_key(key).expire_at(key, expires_at.get())
+    }
+
+    /// Reads the remaining lifetime without marking the key as accessed.
+    pub fn ttl(&self, key: impl AsRef<[u8]>) -> Ttl {
+        let key = key.as_ref();
+        self.shard_for_key(key).ttl(key)
     }
 
     /// Finds the exact [Shard] for the given key.

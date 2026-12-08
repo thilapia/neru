@@ -10,4 +10,4 @@ mod store;
 
 pub use entry::Entry;
 pub use error::StoreError;
-pub use store::Store;
+pub use store::{Store, Ttl};

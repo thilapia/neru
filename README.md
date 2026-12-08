@@ -38,6 +38,8 @@ redis-cli -2 SET greeting hello
 redis-cli -2 GET greeting
 redis-cli -2 SET flash hello PX 1500
 redis-cli -2 SETEX session 60 active
+redis-cli -2 EXPIRE greeting 30
+redis-cli -2 TTL greeting
 redis-cli -2 DEL greeting session
 ```
 
@@ -47,14 +49,16 @@ active replies time to finish.
 
 ## What works today
 
-| Command                   | Behavior                                           |
-|---------------------------|----------------------------------------------------|
-| `PING [message]`          | Returns `PONG` or echoes the message.              |
-| `GET key`                 | Reads a live value or returns nil.                 |
-| `SET key value`           | Writes a value and clears any existing expiration. |
-| `SET key value PX milliseconds` | Writes a value with a TTL in milliseconds. |
-| `SETEX key seconds value` | Writes a value with a TTL in whole seconds.        |
-| `DEL key [key ...]`       | Deletes keys and returns the number of live keys removed. |
+| Command                         | Behavior                                                                                    |
+|---------------------------------|---------------------------------------------------------------------------------------------|
+| `PING [message]`                | Returns `PONG` or echoes the message.                                                       |
+| `GET key`                       | Reads a live value or returns nil.                                                          |
+| `SET key value`                 | Writes a value and clears any existing expiration.                                          |
+| `SET key value PX milliseconds` | Writes a value with a TTL in milliseconds.                                                  |
+| `SETEX key seconds value`       | Writes a value with a TTL in whole seconds.                                                 |
+| `EXPIRE key seconds`            | Sets a timeout on a live key. Zero or negative timeouts delete it immediately.              |
+| `TTL key`                       | Returns remaining seconds, `-1` for a persistent key, or `-2` for a missing or expired key. |
+| `DEL key [key ...]`             | Deletes keys and returns the number of live keys removed.                                   |
 
 The server handles pipelined RESP2 commands. Client support depends on whether the client can use RESP2 and stick to the
 commands above. Other connections can interleave operations between keys in a multi-key `DEL`. RESP3, persistence,
@@ -65,7 +69,8 @@ covers key and value payloads. Hash-map overhead, entry metadata, and network bu
 
 ## Embed the store
 
-[`neru-store`](crates/neru-store) exposes synchronous `Store::get`, `Store::set`, and `Store::del` methods over binary keys. It has no
+[`neru-store`](crates/neru-store) exposes synchronous `Store::get`, `Store::set`, and `Store::del` methods over binary
+keys. It has no
 dependency on Tokio or the network server, so a Rust application can use it in-process today. [
 `neru-server`](crates/neru-server) is the standalone TCP adapter for that same core.
 
