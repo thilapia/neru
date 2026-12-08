@@ -1,5 +1,3 @@
 mod expire;
 
-pub enum GenericCommand {
-    
-}
+pub enum GenericCommand {}
