@@ -7,4 +7,18 @@ license.workspace = true
 repository.workspace = true
 categories.workspace = true
 
+[features]
+default = ["simd"]
+simd = ["avx512", "neon"]
+avx512 = []
+neon = []
+bytes = ["dep:bytes"]
+tokio-codec = ["bytes", "dep:tokio-util"]
+
 [dependencies]
+bytes = { workspace = true, optional = true }
+tokio-util = { version = "0.7.20", default-features = false, features = ["codec"], optional = true }
+
+[dev-dependencies]
+criterion = { version = "0.8.2" }
+redis-protocol = { version = "6.0.0", default-features = false, features = ["std", "resp2", "bytes"] }

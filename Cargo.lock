@@ -535,6 +535,12 @@ dependencies = [
 [[package]]
 name = "neru-resp2"
 version = "0.1.0"
+dependencies = [
+ "bytes",
+ "criterion",
+ "redis-protocol",
+ "tokio-util",
+]
 
 [[package]]
 name = "neru-server"
