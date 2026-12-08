@@ -6,11 +6,14 @@ pub(in crate::parser) use backend::*;
 pub use error::ParseError;
 pub use frame::Frame;
 
+use crate::parser::frame::Array;
+
 pub(crate) struct Parser {
     backend: SelectedBackend,
 }
 
 impl Parser {
+    /// Selects an available SIMD backend or falls back to scalar scanning.
     pub(crate) fn new() -> Self {
         #[cfg(all(feature = "avx512", target_arch = "x86_64"))]
         if let Some(backend) = backend::Avx512Backend::detect() {
@@ -31,15 +34,13 @@ impl Parser {
         }
     }
 
-    /// Parses one RESP2 frame and returns it with the total bytes consumed.
+    /// Parses one RESP2 frame and returns it with the number of bytes it occupies.
     ///
-    /// Byte payloads borrow from `input`.
+    /// Byte payloads and array contents borrow from `input`.
+    ///
+    /// Arrays are validated through their last child before being returned.
     ///
     /// Returns `Ok(None)` for incomplete input and `Err` for malformed input.
-    ///
-    /// # Panics
-    ///
-    /// Array parsing is currently unimplemented.
     pub(crate) fn parse<'a>(
         &self,
         input: &'a [u8],
@@ -93,7 +94,24 @@ impl Parser {
                     _ => Err(ParseError::InvalidTerminator),
                 }
             }
-            b'*' => todo!("parse integer, bulk string, and array frames"),
+            b'*' => {
+                let Some((header, header_len)) = self.read_line(body)? else {
+                    return Ok(None);
+                };
+                let prefix_len = 1 + header_len;
+                if header == b"-1" {
+                    return Ok(Some((Frame::Array(None), prefix_len)));
+                }
+
+                let count = Self::parse_length(header)?;
+                let children = &body[header_len..];
+                let Some(children_len) = self.scan_array_children(children, count)? else {
+                    return Ok(None);
+                };
+
+                let array = Array::new(&children[..children_len], count);
+                Ok(Some((Frame::Array(Some(array)), prefix_len + children_len)))
+            }
             _ => Err(ParseError::InvalidType(marker)),
         }
     }
@@ -147,9 +165,10 @@ impl Parser {
         }
     }
 
-    /// Decodes an unsigned ASCII decimal length as a `usize`.
+    /// Decodes a bulk length or array count from unsigned ASCII decimal digits.
     ///
-    /// Returns `InvalidLength` for empty input, non-digit bytes, or overflow.
+    /// Returns `InvalidLength` for empty input, non-digit bytes, or `usize` overflow.
+    /// Callers handle the `-1` null marker before calling this function.
     fn parse_length(input: &[u8]) -> Result<usize, ParseError> {
         if input.is_empty() {
             return Err(ParseError::InvalidLength);
@@ -169,6 +188,50 @@ impl Parser {
         }
 
         Ok(len)
+    }
+
+    /// Validates `pending` child frames and returns the bytes they occupy.
+    ///
+    /// Nested headers consume one pending slot and add their children to the count.
+    /// Returns `Ok(None)` if more bytes are needed to finish the scan.
+    fn scan_array_children(
+        &self,
+        input: &[u8],
+        mut pending: usize,
+    ) -> Result<Option<usize>, ParseError> {
+        let mut rest = input;
+
+        while pending != 0 {
+            match rest {
+                [] => return Ok(None),
+                [b'*', body @ ..] => {
+                    let Some((header, header_len)) = self.read_line(body)? else {
+                        return Ok(None);
+                    };
+
+                    pending -= 1;
+                    if header != b"-1" {
+                        let children = Self::parse_length(header)?;
+                        pending = pending
+                            .checked_add(children)
+                            .ok_or(ParseError::InvalidLength)?;
+                    }
+
+                    rest = &body[header_len..];
+                }
+                _ => {
+                    let Some((_, consumed)) = self.parse(rest)? else {
+                        return Ok(None);
+                    };
+
+                    pending -= 1;
+
+                    rest = &rest[consumed..];
+                }
+            }
+        }
+
+        Ok(Some(input.len() - rest.len()))
     }
 }
 
@@ -343,6 +406,128 @@ mod tests {
                 "{input:?}"
             );
         }
+    }
+
+    #[test]
+    fn parse_waits_for_every_child_in_a_nested_array() {
+        let parser = Parser::new();
+        let input = b"*2\r\n*1\r\n$3\r\nhey\r\n:7\r\n";
+
+        for end in 0..input.len() {
+            let prefix = &input[..end];
+            assert!(parser.parse(prefix).unwrap().is_none(), "{prefix:?}");
+        }
+        assert!(matches!(
+            parser.parse(input),
+            Ok(Some((Frame::Array(Some(_)), consumed))) if consumed == input.len()
+        ));
+    }
+
+    #[test]
+    fn parse_rejects_invalid_array_counts_and_children() {
+        let parser = Parser::new();
+
+        for input in [
+            b"*\r\n".as_slice(),
+            b"*-2\r\n",
+            b"*+1\r\n",
+            b"*1\r\n*no\r\n",
+        ] {
+            assert!(
+                matches!(parser.parse(input), Err(ParseError::InvalidLength)),
+                "{input:?}"
+            );
+        }
+        assert!(matches!(
+            parser.parse(b"*1\r\n*1\r\n$1\r\nx\n"),
+            Err(ParseError::InvalidTerminator)
+        ));
+        assert!(matches!(
+            parser.parse(b"*1\r\n?"),
+            Err(ParseError::InvalidType(b'?'))
+        ));
+    }
+
+    #[test]
+    fn parse_integer_handles_signed_boundaries_and_rejects_invalid_digits() {
+        for (input, expected) in [
+            (b"+007".as_slice(), 7),
+            (b"-0", 0),
+            (b"9223372036854775807", i64::MAX),
+            (b"-9223372036854775808", i64::MIN),
+        ] {
+            assert_eq!(Parser::parse_integer(input).unwrap(), expected);
+        }
+
+        for input in [
+            b"".as_slice(),
+            b"-",
+            b"+ 1",
+            b"9223372036854775808",
+            b"-9223372036854775809",
+            b"99999999999999999999",
+        ] {
+            assert!(matches!(
+                Parser::parse_integer(input),
+                Err(ParseError::InvalidInteger)
+            ));
+        }
+    }
+
+    #[test]
+    fn parse_length_accepts_usize_max_and_rejects_signs_and_overflow() {
+        let max = usize::MAX.to_string();
+        let overflow = format!("{max}0");
+
+        assert_eq!(Parser::parse_length(b"000").unwrap(), 0);
+        assert_eq!(Parser::parse_length(b"0012").unwrap(), 12);
+        assert_eq!(Parser::parse_length(max.as_bytes()).unwrap(), usize::MAX);
+
+        for input in [b"".as_slice(), b"-1", b"+1", b"1x", overflow.as_bytes()] {
+            assert!(matches!(
+                Parser::parse_length(input),
+                Err(ParseError::InvalidLength)
+            ));
+        }
+    }
+
+    #[test]
+    fn scan_array_children_stops_at_the_requested_count() {
+        let parser = Parser::new();
+        let input = b"*0\r\n*-1\r\n:7\r\n?";
+
+        assert_eq!(parser.scan_array_children(input, 0).unwrap(), Some(0));
+        assert_eq!(parser.scan_array_children(input, 1).unwrap(), Some(4));
+        assert_eq!(parser.scan_array_children(input, 2).unwrap(), Some(9));
+        assert_eq!(parser.scan_array_children(input, 3).unwrap(), Some(13));
+        assert_eq!(parser.scan_array_children(&input[..9], 3).unwrap(), None);
+    }
+
+    #[test]
+    fn scan_array_children_rejects_pending_count_overflow() {
+        let parser = Parser::new();
+        let header = format!("*{}\r\n", usize::MAX);
+
+        assert_eq!(
+            parser.scan_array_children(header.as_bytes(), 1).unwrap(),
+            None
+        );
+        assert!(matches!(
+            parser.scan_array_children(header.as_bytes(), 2),
+            Err(ParseError::InvalidLength)
+        ));
+    }
+
+    #[test]
+    fn scan_array_children_handles_deep_nesting() {
+        let parser = Parser::new();
+        let mut input = b"*1\r\n".repeat(16_384);
+        input.extend_from_slice(b":7\r\n");
+
+        assert_eq!(
+            parser.scan_array_children(&input, 1).unwrap(),
+            Some(input.len())
+        );
     }
 
     #[test]
