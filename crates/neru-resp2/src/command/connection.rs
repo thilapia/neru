@@ -19,7 +19,7 @@ impl<'a> ConnectionCommand<'a> {
             Some(Frame::BulkString(Some(message))) if args.next().is_none() => Ok(Self::Ping {
                 message: Some(message),
             }),
-            _ => Err(CommandError::InvalidArguments),
+            _ => Err(CommandError::InvalidArguments("ping")),
         }
     }
 }

@@ -1,15 +1,9 @@
+use super::Reply;
+use super::Reply::{Error, Integer};
 use neru_store::{Store, Ttl};
-use redis_protocol::resp2::types::{
-    BytesFrame,
-    BytesFrame::{BulkString, Error, Integer},
-};
 use std::num::NonZeroU64;
 
-pub(super) fn expire(store: &Store, args: &[BytesFrame]) -> BytesFrame {
-    let [BulkString(key), BulkString(seconds)] = args else {
-        return Error("ERR wrong number or type of arguments for 'expire' command".into());
-    };
-
+pub(super) fn expire(store: &Store, key: &[u8], seconds: &[u8]) -> Reply<'static> {
     let Some(seconds) = super::parse_integer(seconds) else {
         return Error("ERR value is not an integer or out of range".into());
     };
@@ -33,11 +27,7 @@ pub(super) fn expire(store: &Store, args: &[BytesFrame]) -> BytesFrame {
     Integer(i64::from(store.expire_at(key, deadline)))
 }
 
-pub(super) fn ttl(store: &Store, args: &[BytesFrame]) -> BytesFrame {
-    let [BulkString(key)] = args else {
-        return Error("ERR wrong number or type of arguments for 'ttl' command".into());
-    };
-
+pub(super) fn ttl(store: &Store, key: &[u8]) -> Reply<'static> {
     Integer(match store.ttl(key) {
         Ttl::Missing => -2,
         Ttl::Persistent => -1,

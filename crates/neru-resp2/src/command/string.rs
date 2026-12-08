@@ -40,7 +40,7 @@ impl<'a> StringCommand<'a> {
     pub(super) fn get(mut args: ArrayChildren<'_, 'a>) -> Result<Self, CommandError> {
         match (args.next(), args.next()) {
             (Some(Frame::BulkString(Some(key))), None) => Ok(Self::Get { key }),
-            _ => Err(CommandError::InvalidArguments),
+            _ => Err(CommandError::InvalidArguments("get")),
         }
     }
 
@@ -49,7 +49,7 @@ impl<'a> StringCommand<'a> {
         let (Some(Frame::BulkString(Some(key))), Some(Frame::BulkString(Some(value)))) =
             (args.next(), args.next())
         else {
-            return Err(CommandError::InvalidArguments);
+            return Err(CommandError::InvalidArguments("set"));
         };
 
         let px = match args.next() {
@@ -79,7 +79,7 @@ impl<'a> StringCommand<'a> {
                 seconds,
                 value,
             }),
-            _ => Err(CommandError::InvalidArguments),
+            _ => Err(CommandError::InvalidArguments("setex")),
         }
     }
 }

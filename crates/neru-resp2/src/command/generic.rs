@@ -61,7 +61,7 @@ impl<'a> GenericCommand<'a> {
     pub(super) fn del(mut args: ArrayChildren<'_, 'a>) -> Result<Self, CommandError> {
         let (encoded, count) = args.remaining_parts();
         if count == 0 || !args.all(|arg| matches!(arg, Frame::BulkString(Some(_)))) {
-            return Err(CommandError::InvalidArguments);
+            return Err(CommandError::InvalidArguments("del"));
         }
 
         Ok(Self::Del {
@@ -75,7 +75,7 @@ impl<'a> GenericCommand<'a> {
             (Some(Frame::BulkString(Some(key))), Some(Frame::BulkString(Some(seconds))), None) => {
                 Ok(Self::Expire { key, seconds })
             }
-            _ => Err(CommandError::InvalidArguments),
+            _ => Err(CommandError::InvalidArguments("expire")),
         }
     }
 
@@ -83,7 +83,7 @@ impl<'a> GenericCommand<'a> {
     pub(super) fn ttl(mut args: ArrayChildren<'_, 'a>) -> Result<Self, CommandError> {
         match (args.next(), args.next()) {
             (Some(Frame::BulkString(Some(key))), None) => Ok(Self::Ttl { key }),
-            _ => Err(CommandError::InvalidArguments),
+            _ => Err(CommandError::InvalidArguments("ttl")),
         }
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "neru-server"
-version = "0.1.0-alpha.0"
+version = "0.1.0-alpha.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -9,6 +9,7 @@ categories.workspace = true
 
 [dependencies]
 # internal
+neru-resp2 = { path = "../neru-resp2", features = ["tokio-codec"] }
 neru-store = { workspace = true }
 
 # async
@@ -17,12 +18,8 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 tokio-stream = { workspace = true }
 
-# types
-bytes = { workspace = true }
-
 # util
 chrono = { workspace = true }
-redis-protocol = { workspace = true }
 
 # logging
 tracing = { workspace = true }

@@ -1,19 +1,16 @@
-use bytes::Bytes;
+use super::Reply;
+use super::Reply::{Error, SimpleString};
 use neru_store::{Entry, Store, StoreError};
-use redis_protocol::resp2::types::{
-    BytesFrame,
-    BytesFrame::{BulkString, Error, SimpleString},
-};
 
-pub(super) fn execute(store: &Store, args: &[BytesFrame]) -> BytesFrame {
-    match args {
-        [BulkString(key), BulkString(value)] => set_value(store, key, value, 0),
-        [
-            BulkString(key),
-            BulkString(value),
-            BulkString(option),
-            BulkString(ttl),
-        ] if option.eq_ignore_ascii_case(b"PX") => set_with_ttl(
+pub(super) fn execute(
+    store: &Store,
+    key: &[u8],
+    value: &[u8],
+    px: Option<&[u8]>,
+) -> Reply<'static> {
+    match px {
+        None => set_value(store, key, value, 0),
+        Some(ttl) => set_with_ttl(
             store,
             key,
             value,
@@ -21,8 +18,6 @@ pub(super) fn execute(store: &Store, args: &[BytesFrame]) -> BytesFrame {
             1,
             "ERR invalid expire time in 'set' command",
         ),
-        [BulkString(_), BulkString(_), _, ..] => Error("ERR syntax error".into()),
-        _ => Error("ERR expected SET key value".into()),
     }
 }
 
@@ -33,7 +28,7 @@ pub(super) fn set_with_ttl(
     ttl: &[u8],
     millis_per_unit: i64,
     invalid_expiry: &'static str,
-) -> BytesFrame {
+) -> Reply<'static> {
     let Some(ttl) = super::parse_integer(ttl) else {
         return Error("ERR value is not an integer or out of range".into());
     };
@@ -54,9 +49,9 @@ pub(super) fn set_with_ttl(
     set_value(store, key, value, expires_at as u64)
 }
 
-fn set_value(store: &Store, key: &[u8], value: &[u8], expires_at: u64) -> BytesFrame {
+fn set_value(store: &Store, key: &[u8], value: &[u8], expires_at: u64) -> Reply<'static> {
     match store.set(key, Entry::new(value, expires_at)) {
-        Ok(()) => SimpleString(Bytes::from_static(b"OK")),
+        Ok(()) => SimpleString(b"OK"),
         Err(StoreError::MemoryLimitReached) => {
             Error("OOM command not allowed when used memory > 'maxmemory'.".into())
         }
@@ -65,20 +60,10 @@ fn set_value(store: &Store, key: &[u8], value: &[u8], expires_at: u64) -> BytesF
 
 #[cfg(test)]
 mod tests {
-    use super::super::execute;
-    use super::*;
-    use redis_protocol::resp2::types::BytesFrame::Array;
+    use super::super::request;
+    use neru_store::{Entry, Store};
     use std::num::{NonZeroU64, NonZeroUsize};
     use std::time::Duration;
-
-    fn request(parts: &[&[u8]]) -> BytesFrame {
-        Array(
-            parts
-                .iter()
-                .map(|part| BulkString(Bytes::copy_from_slice(part)))
-                .collect(),
-        )
-    }
 
     #[tokio::test]
     async fn set_px_expires_in_milliseconds() {
@@ -87,8 +72,8 @@ mod tests {
         let value = b"v\x00\xff";
         let before = chrono::Utc::now().timestamp_millis() as u64;
         assert_eq!(
-            execute(&store, request(&[b"SET", key, value, b"pX", b"750"])),
-            SimpleString(Bytes::from_static(b"OK")),
+            request(&store, &[b"SET", key, value, b"pX", b"750"]),
+            b"+OK\r\n".as_slice(),
         );
         let after = chrono::Utc::now().timestamp_millis() as u64;
         let entry = store.get(key).unwrap();
@@ -105,8 +90,8 @@ mod tests {
         store.set("k", Entry::new(&b"old"[..], u64::MAX)).unwrap();
         for ttl in [b"0".as_slice(), b"-1", b"9223372036854775807"] {
             assert_eq!(
-                execute(&store, request(&[b"SET", b"k", b"new", b"PX", ttl])),
-                Error("ERR invalid expire time in 'set' command".into()),
+                request(&store, &[b"SET", b"k", b"new", b"PX", ttl]),
+                b"-ERR invalid expire time in 'set' command\r\n".as_slice(),
             );
         }
         for ttl in [
@@ -117,23 +102,23 @@ mod tests {
             b"\xff",
         ] {
             assert_eq!(
-                execute(&store, request(&[b"SET", b"k", b"new", b"PX", ttl])),
-                Error("ERR value is not an integer or out of range".into()),
+                request(&store, &[b"SET", b"k", b"new", b"PX", ttl]),
+                b"-ERR value is not an integer or out of range\r\n".as_slice(),
             );
         }
         for args in [
             &[b"SET".as_slice(), b"k", b"new", b"PX"][..],
             &[b"SET".as_slice(), b"k", b"new", b"PX", b"1", b"PX", b"1"][..],
         ] {
-            assert!(matches!(execute(&store, request(args)), Error(_)));
+            assert_eq!(request(&store, args), b"-ERR syntax error\r\n".as_slice());
         }
         let entry = store.get("k").unwrap();
         assert_eq!(&**entry.value(), b"old");
         assert_eq!(entry.expires_at(), u64::MAX);
 
         assert_eq!(
-            execute(&store, request(&[b"SET", b"k", b"new"])),
-            SimpleString(Bytes::from_static(b"OK")),
+            request(&store, &[b"SET", b"k", b"new"]),
+            b"+OK\r\n".as_slice(),
         );
         assert_eq!(store.get("k").unwrap().expires_at(), 0);
     }

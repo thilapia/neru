@@ -12,8 +12,12 @@ pub enum CommandError {
     #[error("unknown command")]
     UnknownCommand,
 
-    #[error("wrong number or type of arguments")]
-    InvalidArguments,
+    /// A command received the wrong number or type of arguments.
+    #[error("wrong number or type of arguments for '{0}' command")]
+    InvalidArguments(
+        /// The command name in lowercase.
+        &'static str,
+    ),
 
     #[error("syntax error")]
     Syntax,

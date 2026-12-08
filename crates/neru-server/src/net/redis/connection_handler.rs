@@ -1,9 +1,11 @@
 use super::commands::execute;
 use futures_util::{FutureExt, SinkExt};
+use neru_resp2::{
+    Frame,
+    codec::{CodecError, TokioCodec},
+};
 use neru_store::Store;
-use redis_protocol::codec::Resp2;
-use redis_protocol::error::RedisProtocolError;
-use redis_protocol::resp2::types::BytesFrame;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use tokio::net::TcpStream;
 use tokio_stream::StreamExt;
@@ -11,15 +13,16 @@ use tokio_util::codec::Framed;
 use tokio_util::sync::CancellationToken;
 
 const MAX_REPLIES_PER_BATCH: usize = 64;
+const MAX_FRAME_LEN: NonZeroUsize = NonZeroUsize::new(512 * 1024 * 1024).unwrap();
 
 pub(super) async fn connection_handler(
     stream: TcpStream,
     store: Arc<Store>,
     shutdown: CancellationToken,
-) -> Result<(), RedisProtocolError> {
+) -> Result<(), CodecError> {
     stream.set_nodelay(true)?;
 
-    let mut connection = Framed::new(stream, Resp2::default());
+    let mut connection = Framed::new(stream, TokioCodec::new(MAX_FRAME_LEN));
 
     'connection: loop {
         let frame = tokio::select! {
@@ -32,7 +35,9 @@ pub(super) async fn connection_handler(
             break;
         };
 
-        connection.feed(execute(&store, frame)).await?;
+        let decoder = connection.codec().decoder();
+        let reply = execute(&store, decoder, frame.frame(decoder));
+        connection.feed(reply.frame()).await?;
 
         // Drain buffered requests in order. A partial frame must not delay pending replies.
         for _ in 1..MAX_REPLIES_PER_BATCH {
@@ -43,19 +48,23 @@ pub(super) async fn connection_handler(
                 break 'connection;
             }
             match connection.try_next().now_or_never() {
-                Some(Ok(Some(frame))) => connection.feed(execute(&store, frame)).await?,
+                Some(Ok(Some(frame))) => {
+                    let decoder = connection.codec().decoder();
+                    let reply = execute(&store, decoder, frame.frame(decoder));
+                    connection.feed(reply.frame()).await?;
+                }
                 Some(Ok(None)) => break 'connection,
                 Some(Err(error)) => {
-                    SinkExt::<BytesFrame>::flush(&mut connection).await?;
+                    SinkExt::<Frame<'_>>::flush(&mut connection).await?;
                     return Err(error);
                 }
                 None => break,
             }
         }
-        SinkExt::<BytesFrame>::flush(&mut connection).await?;
+        SinkExt::<Frame<'_>>::flush(&mut connection).await?;
     }
 
-    SinkExt::<BytesFrame>::close(&mut connection).await
+    SinkExt::<Frame<'_>>::close(&mut connection).await
 }
 
 #[cfg(test)]
@@ -66,6 +75,38 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn echoes_binary_ping_and_keeps_command_errors_in_pipeline_order()
+    -> color_eyre::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let mut client = TcpStream::connect(listener.local_addr()?).await?;
+        let (socket, _) = listener.accept().await?;
+        let store = Store::new(NonZeroUsize::MIN, NonZeroU64::new(1024).unwrap());
+        let handler = tokio::spawn(connection_handler(socket, store, CancellationToken::new()));
+
+        client
+            .write_all(
+                b"*2\r\n$4\r\nPING\r\n$2\r\n\x00\xff\r\n\
+              *1\r\n$3\r\nGET\r\n\
+              *4\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n$2\r\nNX\r\n\
+              *2\r\n$3\r\nGET\r\n$1\r\nk\r\n",
+            )
+            .await?;
+        client.shutdown().await?;
+
+        let mut replies = Vec::new();
+        timeout(Duration::from_secs(3), client.read_to_end(&mut replies)).await??;
+        assert_eq!(
+            replies,
+            b"$2\r\n\x00\xff\r\n\
+              -ERR wrong number or type of arguments for 'get' command\r\n\
+              -ERR syntax error\r\n\
+              $-1\r\n"
+        );
+        timeout(Duration::from_secs(3), handler).await???;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn enables_nodelay_on_the_accepted_socket() -> color_eyre::Result<()> {

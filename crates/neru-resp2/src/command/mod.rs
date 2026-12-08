@@ -122,7 +122,10 @@ mod tests {
             b"*4\r\n$6\r\nEXPIRE\r\n$1\r\nk\r\n$1\r\n1\r\n$2\r\nNX\r\n",
             b"*2\r\n$4\r\nPING\r\n$-1\r\n",
         ] {
-            assert!(matches!(decode(input), Err(CommandError::InvalidArguments)));
+            assert!(matches!(
+                decode(input),
+                Err(CommandError::InvalidArguments(_))
+            ));
         }
         assert!(matches!(
             decode(b"*1\r\n$4\r\nECHO\r\n"),
@@ -171,7 +174,7 @@ mod tests {
             let (frame, _) = decoder.peek(input).unwrap().unwrap();
             assert!(matches!(
                 Command::decode(&decoder, frame),
-                Err(CommandError::InvalidArguments)
+                Err(CommandError::InvalidArguments("get"))
             ));
         }
     }

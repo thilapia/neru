@@ -24,7 +24,6 @@ bytes = { version = "1.12.2" }
 
 # util
 chrono = { version = "0.4.45", features = ["clock"] }
-redis-protocol = { version = "6.0.0", features = ["bytes", "codec"] }
 
 # logging
 tracing = { version = "0.1.44" }
