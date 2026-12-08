@@ -16,11 +16,18 @@ bytes = ["dep:bytes"]
 tokio-codec = ["bytes", "dep:tokio-util"]
 
 [dependencies]
+# async
+tokio-util = { workspace = true, default-features = false, features = ["codec"], optional = true }
+
+# types
 bytes = { workspace = true, optional = true }
-tokio-util = { version = "0.7.20", default-features = false, features = ["codec"], optional = true }
+
+# error handling
+thiserror = { workspace = true }
 
 [dev-dependencies]
 criterion = { version = "0.8.2" }
+
 # Version 6.0's RESP2 frame types import RESP3 frame types.
 redis-protocol = { version = "6.0.0", default-features = false, features = ["std", "resp2", "resp3", "bytes"] }
 

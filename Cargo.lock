@@ -539,6 +539,7 @@ dependencies = [
  "bytes",
  "criterion",
  "redis-protocol",
+ "thiserror",
  "tokio-util",
 ]
 
