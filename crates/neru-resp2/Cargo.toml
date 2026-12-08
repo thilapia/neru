@@ -21,4 +21,5 @@ tokio-util = { version = "0.7.20", default-features = false, features = ["codec"
 
 [dev-dependencies]
 criterion = { version = "0.8.2" }
-redis-protocol = { version = "6.0.0", default-features = false, features = ["std", "resp2", "bytes"] }
+# Version 6.0's RESP2 frame types import RESP3 frame types.
+redis-protocol = { version = "6.0.0", default-features = false, features = ["std", "resp2", "resp3", "bytes"] }
