@@ -35,7 +35,27 @@ impl Parser {
         &self,
         input: &'a [u8],
     ) -> Result<Option<(Frame<'a>, usize)>, ParseError> {
-        todo!("parse a RESP2 frame")
+        let Some((&marker, body)) = input.split_first() else {
+            return Ok(None);
+        };
+
+        match marker {
+            b'+' | b'-' => {
+                let Some((line, consumed)) = self.read_line(body)? else {
+                    return Ok(None);
+                };
+
+                let frame = if marker == b'+' {
+                    Frame::SimpleString(line)
+                } else {
+                    Frame::Error(line)
+                };
+
+                Ok(Some((frame, consumed + 1)))
+            }
+            b':' | b'$' | b'*' => todo!("parse integer, bulk string, and array frames"),
+            _ => Err(ParseError::InvalidType(marker)),
+        }
     }
 
     fn read_line<'a>(&self, input: &'a [u8]) -> Result<Option<(&'a [u8], usize)>, ParseError> {
@@ -53,7 +73,52 @@ impl Parser {
 
 #[cfg(test)]
 mod tests {
-    use super::{ParseError, Parser};
+    use super::{Frame, ParseError, Parser};
+
+    #[test]
+    fn parse_borrows_simple_strings_and_errors_from_pipelined_input() {
+        let parser = Parser::new();
+        let input = b"+OK\r\n-ERR nope\r\n";
+
+        let (Frame::SimpleString(line), consumed) = parser.parse(input).unwrap().unwrap() else {
+            panic!("expected a simple string");
+        };
+        assert_eq!(line, b"OK");
+        assert_eq!(line.as_ptr(), input[1..].as_ptr());
+        assert_eq!(consumed, 5);
+
+        let remaining = &input[consumed..];
+        let (Frame::Error(line), consumed) = parser.parse(remaining).unwrap().unwrap() else {
+            panic!("expected an error reply");
+        };
+        assert_eq!(line, b"ERR nope");
+        assert_eq!(line.as_ptr(), remaining[1..].as_ptr());
+        assert_eq!(consumed, 11);
+    }
+
+    #[test]
+    fn parse_waits_for_complete_simple_strings_and_errors() {
+        let parser = Parser::new();
+
+        for input in [b"+OK\r\n".as_slice(), b"-ERR nope\r\n"] {
+            for end in 0..input.len() {
+                let prefix = &input[..end];
+                assert!(parser.parse(prefix).unwrap().is_none(), "{prefix:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn parse_rejects_invalid_terminators_in_simple_strings_and_errors() {
+        let parser = Parser::new();
+
+        for input in [b"+OK\n".as_slice(), b"-ERR nope\rX"] {
+            assert!(
+                matches!(parser.parse(input), Err(ParseError::InvalidTerminator)),
+                "{input:?}"
+            );
+        }
+    }
 
     #[test]
     fn read_line_borrows_payload_and_consumes_only_the_first_line() {

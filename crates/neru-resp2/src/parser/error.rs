@@ -4,4 +4,7 @@ use thiserror::Error;
 pub enum ParseError {
     #[error("the protocol line has an incorrect line terminator")]
     InvalidTerminator,
+
+    #[error("invalid operation type: {0}")]
+    InvalidType(u8)
 }
