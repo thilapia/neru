@@ -4,9 +4,7 @@ mod frame;
 
 pub(in crate::parser) use backend::*;
 pub use error::ParseError;
-pub use frame::Frame;
-
-use crate::parser::frame::Array;
+pub use frame::{Array, Frame};
 
 pub(crate) struct Parser {
     backend: SelectedBackend,

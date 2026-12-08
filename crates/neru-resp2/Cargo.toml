@@ -12,15 +12,14 @@ default = ["simd"]
 simd = ["avx512", "neon"]
 avx512 = []
 neon = []
-bytes = ["dep:bytes"]
-tokio-codec = ["bytes", "dep:tokio-util"]
+tokio-codec = ["dep:tokio-util"]
 
 [dependencies]
 # async
 tokio-util = { workspace = true, default-features = false, features = ["codec"], optional = true }
 
 # types
-bytes = { workspace = true, optional = true }
+bytes = { workspace = true }
 
 # error handling
 thiserror = { workspace = true }
