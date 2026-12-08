@@ -9,5 +9,5 @@ pub enum ParseError {
     InvalidType(u8),
 
     #[error("the received integer is invalid")]
-    InvalidInteger
+    InvalidInteger,
 }

@@ -31,6 +31,15 @@ impl Parser {
         }
     }
 
+    /// Parses one RESP2 frame and returns it with the total bytes consumed.
+    ///
+    /// Byte payloads borrow from `input`.
+    ///
+    /// Returns `Ok(None)` for incomplete input and `Err` for malformed input.
+    ///
+    /// # Panics
+    ///
+    /// Bulk string and array parsing is currently unimplemented.
     pub(crate) fn parse<'a>(
         &self,
         input: &'a [u8],
@@ -66,6 +75,9 @@ impl Parser {
         }
     }
 
+    /// Borrows the first line without its CRLF and counts the bytes including CRLF.
+    ///
+    /// Returns `Ok(None)` for an incomplete line and `Err` for an invalid terminator.
     fn read_line<'a>(&self, input: &'a [u8]) -> Result<Option<(&'a [u8], usize)>, ParseError> {
         let Some(index) = self.backend.find_line_break(input) else {
             return Ok(None);
@@ -78,6 +90,9 @@ impl Parser {
         }
     }
 
+    /// Parses ASCII decimal digits with an optional leading `+` or `-` as an `i64`.
+    ///
+    /// Returns an error for missing digits, non-digit bytes, or overflow.
     fn parse_integer(input: &[u8]) -> Result<i64, ParseError> {
         let (negative, digits) = match input {
             [b'-', digits @ ..] => (true, digits),
