@@ -1,4 +1,5 @@
 mod config;
+mod shard;
 mod storage;
 
 pub use config::StoreConfig;
