@@ -1,24 +1,26 @@
 use super::ShardCommand;
 use crate::shard::shard_core::ShardCore;
 use crossfire::{Rx, mpsc};
+use std::time::Instant;
 
 pub(crate) fn run_shard(inbox: Rx<mpsc::Array<ShardCommand>>) {
     let mut shard = ShardCore::new();
+    let clock = Instant::now();
 
     while let Ok(command) = inbox.recv() {
         match command {
             ShardCommand::Set { key, value, reply } => {
-                shard.set(key, value);
+                shard.set(key, value, None);
                 let _ = reply.try_send(());
             }
             ShardCommand::Get { key, reply } => {
-                let result = shard.get(key.as_ref());
+                let result = shard.get(key.as_ref(), clock.elapsed());
 
                 // If the caller is gone, we can safely drop the result as it releases the lease.
                 let _ = reply.try_send(result);
             }
             ShardCommand::Del { key, reply } => {
-                let result = shard.del(key.as_ref());
+                let result = shard.del(key.as_ref(), clock.elapsed());
                 let _ = reply.try_send(result);
             }
         }

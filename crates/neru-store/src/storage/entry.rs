@@ -1,21 +1,34 @@
 use super::ReadLease;
 use bytes::Bytes;
+use std::time::Duration;
 
 /// The value currently stored for a key.
 pub struct Entry {
     value: Bytes,
+    expires_at: Option<Duration>,
 }
 
 impl Entry {
     /// Takes the ownership of the value without copying, cloning, or moving the underlying buffer.
     pub fn new(value: Bytes) -> Self {
-        Self { value }
+        Self::with_deadline(value, None)
     }
 
     /// Acquire a read-only owned view for the value.
     pub fn lease(&self) -> ReadLease {
         // This actually does not clone the underlying buffer, only the handle, just like an Arc.
         ReadLease::new(self.value.clone())
+    }
+
+    /// Takes the ownership of the value without copying, cloning, or moving the underlying buffer
+    /// and sets a deadline (TTL).
+    pub(crate) fn with_deadline(value: Bytes, expires_at: Option<Duration>) -> Self {
+        Self { value, expires_at }
+    }
+
+    /// Validate if an entry is alive at a certain moment in time.
+    pub(crate) fn is_live_at(&self, now: Duration) -> bool {
+        self.expires_at.is_none_or(|deadline| now < deadline)
     }
 }
 
