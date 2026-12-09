@@ -587,6 +587,7 @@ dependencies = [
  "crossfire",
  "serde",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]
