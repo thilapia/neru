@@ -45,6 +45,11 @@ impl Entry {
     pub(crate) fn set_deadline(&mut self, deadline: Duration) {
         self.expires_at = Some(deadline);
     }
+
+    /// Get the current TTL associated with the entry.
+    pub(crate) fn deadline(&self) -> Option<Duration> {
+        self.expires_at
+    }
 }
 
 #[cfg(test)]

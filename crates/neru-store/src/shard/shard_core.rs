@@ -1,24 +1,41 @@
+use crate::shard::ExpirationIndex;
 use crate::storage::Ttl;
 use crate::{Entry, ReadLease};
 use ahash::RandomState;
 use bytes::Bytes;
+use crossfire::waitgroup::Pointer;
 use std::collections::HashMap;
 use std::time::Duration;
 
 /// All the entries owned by a single shard.
 pub(crate) struct ShardCore {
     entries: HashMap<Bytes, Entry, RandomState>,
+    expirations: ExpirationIndex,
 }
 
 impl ShardCore {
     pub(crate) fn new() -> Self {
         Self {
             entries: HashMap::with_hasher(RandomState::new()),
+            expirations: ExpirationIndex::default(),
         }
     }
 
     /// Create or update an entry in the shard.
     pub(crate) fn set(&mut self, key: Bytes, value: Bytes, expires_at: Option<Duration>) {
+        let existing = self.entries.get_key_value(key.as_ref());
+
+        if let Some((stored_key, entry)) = existing
+            && let Some(old_deadline) = entry.deadline()
+        {
+            self.expirations.remove(old_deadline, stored_key.as_ref());
+        }
+
+        if let Some(deadline) = expires_at {
+            let indexed_key = existing.map_or(&key, |(stored_key, _)| stored_key);
+            self.expirations.insert(deadline, indexed_key.clone());
+        }
+
         self.entries
             .insert(key, Entry::with_deadline(value, expires_at));
     }
@@ -33,9 +50,15 @@ impl ShardCore {
 
     /// Deletes an existing value associated with a key.
     pub(crate) fn del(&mut self, key: &[u8], now: Duration) -> bool {
-        self.entries
-            .remove(key)
-            .is_some_and(|entry| entry.is_live_at(now))
+        let Some(entry) = self.entries.remove(key) else {
+            return false;
+        };
+
+        if let Some(deadline) = entry.deadline() {
+            self.expirations.remove(deadline, key);
+        }
+
+        entry.is_live_at(now)
     }
 
     /// Read the TTL for an entry.
@@ -47,7 +70,7 @@ impl ShardCore {
 
     /// Set the expiration of an entry, if not already removed or expired.
     pub(crate) fn expire_at(&mut self, key: &[u8], now: Duration, deadline: Duration) -> bool {
-        let Some(entry) = self.entries.get_mut(key) else {
+        let Some((stored_key, entry)) = self.entries.get_key_value(key) else {
             return false;
         };
 
@@ -55,8 +78,33 @@ impl ShardCore {
             return false;
         }
 
-        entry.set_deadline(deadline);
+        if let Some(old_deadline) = entry.deadline() {
+            self.expirations.remove(old_deadline, stored_key);
+        }
+
+        self.expirations.insert(deadline, stored_key.clone());
+        self.entries
+            .get_mut(key)
+            .expect("the entry was present and the map has not changed")
+            .set_deadline(deadline);
+
         true
+    }
+
+    pub(crate) fn purge_expired(&mut self, now: Duration, limit: usize) -> usize {
+        let mut removed = 0;
+
+        for _ in 0..limit {
+            let Some((deadline, key)) = self.expirations.pop_due(now) else {
+                break;
+            };
+
+            let entry = self.entries.remove(key.as_ref());
+            debug_assert_eq!(entry.as_ref().and_then(Entry::deadline), Some(deadline));
+            removed += usize::from(entry.is_some());
+        }
+
+        removed
     }
 }
 
@@ -118,5 +166,31 @@ mod tests {
 
         assert!(!shard.expire_at(&key, replacement, Duration::from_secs(30)));
         assert!(shard.get(&key, replacement).is_none());
+    }
+
+    #[test]
+    fn purge_is_bounded_and_preserves_an_overwrite_without_ttl() {
+        let mut shard = ShardCore::new();
+        let deadline = Duration::from_secs(5);
+        let key = Bytes::from_static(b"overwritten");
+
+        shard.set(key.clone(), Bytes::from_static(b"old"), Some(deadline));
+        shard.set(key.clone(), Bytes::from_static(b"new"), None);
+
+        for due_key in [b"a", b"b"] {
+            shard.set(
+                Bytes::from_static(due_key),
+                Bytes::from_static(b"due"),
+                Some(deadline),
+            );
+        }
+
+        assert_eq!(shard.purge_expired(deadline, 1), 1);
+        assert_eq!(shard.entries.len(), 2);
+
+        assert_eq!(shard.purge_expired(deadline, 1), 1);
+        assert_eq!(shard.entries.len(), 1);
+
+        assert_eq!(shard.get(&key, deadline).unwrap().as_ref(), b"new");
     }
 }
