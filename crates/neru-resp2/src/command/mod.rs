@@ -1,11 +1,15 @@
 mod connection;
 mod error;
 mod generic;
+#[cfg(feature = "tokio-codec")]
+mod ranges;
 mod string;
 
 pub use connection::ConnectionCommand;
 pub use error::CommandError;
 pub use generic::{GenericCommand, Keys};
+#[cfg(feature = "tokio-codec")]
+pub use ranges::CommandRanges;
 pub use string::StringCommand;
 
 use crate::Frame;
