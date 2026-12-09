@@ -1,9 +1,10 @@
+mod config;
 mod net;
 
 use color_eyre::eyre::WrapErr;
+use config::ServerConfig;
 use net::redis::RedisServer;
 use std::io::{self, IsTerminal};
-use std::num::{NonZeroU64, NonZeroUsize};
 use std::process::ExitCode;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
@@ -30,16 +31,14 @@ async fn main() -> ExitCode {
     }
 }
 
+/// Starts the server and coordinates shutdown on Ctrl+C.
 async fn run() -> color_eyre::Result<()> {
     color_eyre::install().wrap_err("could not install the panic reporter")?;
 
-    let shards_count = NonZeroUsize::try_from(16_usize).wrap_err("invalid default shard count")?;
-    let maximum_memory =
-        NonZeroU64::try_from(64_u64 * 1024 * 1024).wrap_err("invalid default memory limit")?;
+    let config = ServerConfig::from_env()?;
     let shutdown = CancellationToken::new();
 
-    let server = RedisServer::new(shards_count, maximum_memory);
-    let mut server_task = tokio::spawn(server.start("0.0.0.0:6379", shutdown.clone()));
+    let mut server_task = tokio::spawn(RedisServer::start(config, shutdown.clone()));
 
     tokio::select! {
         signal = tokio::signal::ctrl_c() => {

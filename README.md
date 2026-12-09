@@ -43,9 +43,30 @@ redis-cli -2 TTL greeting
 redis-cli -2 DEL greeting session
 ```
 
-The server listens on `0.0.0.0:6379` with 16 shards and a 64 MiB budget for stored key and value bytes. It currently has
-no authentication or TLS. Keep it on a trusted network while experimenting. Ctrl+C stops new connections and gives
-active replies time to finish.
+The server listens on `0.0.0.0:6379` with 16 shards capped at 4 MiB each. An entry must fit in the shard that owns its
+key. The server currently has no authentication or TLS. Keep it on a trusted network while experimenting. Ctrl+C
+stops new connections and gives active replies time to finish.
+
+## Server settings
+
+Set these environment variables before starting the server.
+
+| Environment variable | Default | Purpose |
+| --- | --- | --- |
+| `NERU_LISTEN_ADDR` | `0.0.0.0:6379` | TCP bind address. |
+| `NERU_SHARD_COUNT` | `16` | Dedicated shard threads. |
+| `NERU_BYTE_LIMIT_PER_SHARD` | `4194304` | Charged key and value bytes per shard, including leased values. |
+| `NERU_INITIAL_ENTRIES_PER_SHARD` | `0` | Index entries to reserve per shard on startup. |
+| `NERU_SHARD_QUEUE_DEPTH` | `64` | Commands buffered in each shard inbox. |
+| `NERU_QUEUED_REQUEST_BYTES_PER_SHARD` | Unset | Optional logical request byte limit per shard inbox. |
+| `NERU_EVICTION_POLICY` | `noeviction` | Use `clock` to let the shard evict live keys under memory pressure. |
+| `NERU_EVICTION_SCAN_LIMIT` | `128` | Maximum CLOCK slots visited during a write admission. |
+| `NERU_EXPIRATION_BATCH_LIMIT` | `64` | Maximum expired keys removed per maintenance pass. |
+| `NERU_MAINTENANCE_INTERVAL_MS` | `60000` | Maximum timed wait on the inbox while a deadline is scheduled. |
+| `NERU_MAX_FRAME_BYTES` | `536870912` | Maximum wire length of one RESP2 request. |
+| `NERU_REPLIES_PER_BATCH` | `64` | Number of replies that triggers a flush. |
+| `NERU_PENDING_REPLY_BYTES` | `262144` | Pending reply bytes that trigger a flush. A single reply can exceed this threshold. |
+| `NERU_SHUTDOWN_GRACE_MS` | `5000` | Time allowed for active connections to finish. |
 
 ## What works today
 
@@ -53,26 +74,26 @@ active replies time to finish.
 |---------------------------------|---------------------------------------------------------------------------------------------|
 | `PING [message]`                | Returns `PONG` or echoes the message.                                                       |
 | `GET key`                       | Reads a live value or returns nil.                                                          |
-| `SET key value`                 | Writes a value and clears any existing expiration.                                          |
-| `SET key value PX milliseconds` | Writes a value with a TTL in milliseconds.                                                  |
+| `SET key value [options]`       | Supports `NX`, `XX`, `GET`, `EX`, `PX`, `EXAT`, `PXAT`, and `KEEPTTL`.                       |
 | `SETEX key seconds value`       | Writes a value with a TTL in whole seconds.                                                 |
-| `EXPIRE key seconds`            | Sets a timeout on a live key. Zero or negative timeouts delete it immediately.              |
-| `TTL key`                       | Returns remaining seconds, `-1` for a persistent key, or `-2` for a missing or expired key. |
+| `EXPIRE key seconds`            | Sets a timeout in seconds, with `NX`, `XX`, `GT`, and `LT` conditions.                      |
+| `PEXPIRE key milliseconds`      | Sets a timeout in milliseconds, with the same conditions.                                   |
+| `TTL key` / `PTTL key`          | Returns remaining seconds or milliseconds, `-1` for a persistent key, or `-2` for a missing key. |
 | `DEL key [key ...]`             | Deletes keys and returns the number of live keys removed.                                   |
 
 The server handles pipelined RESP2 commands. Client support depends on whether the client can use RESP2 and stick to the
 commands above. Other connections can interleave operations between keys in a multi-key `DEL`. RESP3, persistence,
 replication, clustering, and transactions are absent at this stage. Restarting the server clears the data.
 
-Expired entries stop appearing in reads. Overwriting or deleting the key reclaims those bytes. The byte budget
-covers key and value payloads. Hash-map overhead, entry metadata, and network buffers sit outside that budget.
+Expired entries stop appearing in reads. An outstanding reply keeps its value bytes charged until the reply finishes
+or the connection closes. The byte budget covers key and value backing. Hash-map overhead, entry metadata, and network
+buffers sit outside that budget.
 
 ## Embed the store
 
-[`neru-store`](crates/neru-store) exposes synchronous `Store::get`, `Store::set`, and `Store::del` methods over binary
-keys. It has no
-dependency on Tokio or the network server, so a Rust application can use it in-process today. [
-`neru-server`](crates/neru-server) is the standalone TCP adapter for that same core.
+[`neru-store`](crates/neru-store) exposes async `Store::get`, `Store::set`, and `Store::del` methods over binary keys.
+It runs its own shard threads and can be used in-process without Tokio. [`neru-server`](crates/neru-server) is the
+standalone TCP adapter for that same core.
 
 The core was designed with portability in mind. Supporting WASM32 builds of the store is a future goal.
 

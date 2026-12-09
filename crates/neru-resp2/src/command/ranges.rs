@@ -11,12 +11,11 @@ pub use set_expiry::SetExpiry;
 pub use time_unit::TimeUnit;
 pub use validation_error::CommandValidationError;
 
-use std::{ops::Range, time::Duration};
-
 use super::{
     Command, CommandError, ConnectionCommand, GenericCommand, StringCommand, command_args,
 };
 use crate::{Frame, codec::Decoder};
+use std::{ops::Range, time::Duration};
 
 /// A command described by payload ranges relative to one complete wire frame.
 #[derive(Debug, PartialEq, Eq)]
@@ -76,6 +75,9 @@ pub enum CommandRanges {
 
         /// Validated relative lifetime. Zero requests immediate expiration.
         ttl: Duration,
+
+        /// Unit from the command name, for command-specific error replies.
+        unit: TimeUnit,
 
         /// Condition to evaluate before changing the expiration.
         condition: ExpireCondition,
@@ -146,6 +148,7 @@ impl CommandRanges {
             return Ok(Self::Expire {
                 key: range(key),
                 ttl,
+                unit,
                 condition,
             });
         }

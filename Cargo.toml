@@ -16,7 +16,6 @@ neru-store = { path = "crates/neru-store" }
 # async
 tokio = { version = "1.54.1", features = ["full"] }
 tokio-util = { version = "0.7.20", features = ["full"] }
-tokio-stream = { version = "0.1.19", features = ["full"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }
 event-listener = { version = "5.4.2" }
 
@@ -30,7 +29,6 @@ serde = { version = "1.0.230", features = ["derive"] }
 bytes = { version = "1.12.2" }
 
 # util
-chrono = { version = "0.4.45", features = ["clock"] }
 ahash = { version = "0.8.16" }
 
 # logging

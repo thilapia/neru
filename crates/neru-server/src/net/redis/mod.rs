@@ -1,10 +1,12 @@
 mod commands;
 mod connection_handler;
+mod reply;
+mod reply_writer;
 
+use crate::config::{ConnectionConfig, ServerConfig};
 use crate::net::redis::connection_handler::connection_handler;
 use color_eyre::eyre::WrapErr;
 use neru_store::Store;
-use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -12,70 +14,62 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
-
-pub struct RedisServer {
+/// Runs the TCP listener and shares the shard router across active clients.
+pub(crate) struct RedisServer {
+    /// Shared handle to the storage engine.
     store: Arc<Store>,
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::Duration;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpStream;
-    use tokio::time::timeout;
-    use tokio_util::sync::CancellationToken;
+    /// Transport settings applied to each accepted socket.
+    connection: ConnectionConfig,
 
-    #[tokio::test]
-    async fn shutdown_closes_the_listener_and_idle_connections() -> color_eyre::Result<()> {
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let address = listener.local_addr()?;
-        let shutdown = CancellationToken::new();
-        let server = RedisServer::new(NonZeroUsize::MIN, NonZeroU64::MIN);
-        let server_task = tokio::spawn(server.serve(listener, shutdown.clone()));
-
-        let mut client = TcpStream::connect(address).await?;
-        client.write_all(b"*1\r\n$4\r\nPING\r\n").await?;
-        let mut reply = [0; 7];
-        timeout(Duration::from_secs(3), client.read_exact(&mut reply)).await??;
-        assert_eq!(&reply, b"+PONG\r\n");
-
-        shutdown.cancel();
-        timeout(Duration::from_secs(3), server_task).await???;
-        assert_eq!(
-            timeout(Duration::from_secs(3), client.read(&mut reply)).await??,
-            0
-        );
-        assert!(TcpStream::connect(address).await.is_err());
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn startup_failure_cancels_the_global_token() {
-        let shutdown = CancellationToken::new();
-        let server = RedisServer::new(NonZeroUsize::MIN, NonZeroU64::MIN);
-
-        assert!(server.start("", shutdown.clone()).await.is_err());
-        assert!(shutdown.is_cancelled());
-    }
+    /// Time available to finish replies after the listener stops.
+    shutdown_grace: Duration,
 }
 
 impl RedisServer {
-    pub fn new(shards_count: NonZeroUsize, maximum_memory: NonZeroU64) -> Self {
-        Self {
-            store: Store::new(shards_count, maximum_memory),
-        }
+    /// Starts worker threads with the configured shard limits.
+    fn new(config: ServerConfig) -> std::io::Result<Self> {
+        Ok(Self {
+            store: Store::start_configured(config.store)?,
+            connection: config.connection,
+            shutdown_grace: config.shutdown_grace,
+        })
     }
 
-    pub async fn start(self, address: &str, shutdown: CancellationToken) -> color_eyre::Result<()> {
+    /// Binds the listener and serves connections until shutdown or a listener error.
+    pub(crate) async fn start(
+        config: ServerConfig,
+        shutdown: CancellationToken,
+    ) -> color_eyre::Result<()> {
         let _cancel_on_exit = shutdown.clone().drop_guard();
-        let listener = TcpListener::bind(address)
+        let listener = TcpListener::bind(&config.listen_addr)
             .await
-            .wrap_err_with(|| format!("could not bind the Redis listener to {address}"))?;
-        self.serve(listener, shutdown).await
+            .wrap_err_with(|| {
+                format!(
+                    "could not bind the Redis listener to {}",
+                    config.listen_addr
+                )
+            })?;
+        let address = listener.local_addr()?;
+        let store_config = config.store;
+        let server = tokio::task::spawn_blocking(move || Self::new(config))
+            .await
+            .wrap_err("store startup task failed")?
+            .wrap_err("could not start the store shards")?;
+        tracing::info!(
+            %address,
+            store = ?store_config,
+            max_frame_bytes = server.connection.max_frame_bytes.get(),
+            replies_per_batch = server.connection.replies_per_batch.get(),
+            pending_reply_bytes = server.connection.pending_reply_bytes.get(),
+            shutdown_grace = ?server.shutdown_grace,
+            "Redis listener started"
+        );
+
+        server.serve(listener, shutdown).await
     }
 
+    /// Accepts clients and drains their tasks within the shutdown grace period.
     async fn serve(
         self,
         listener: TcpListener,
@@ -99,8 +93,9 @@ impl RedisServer {
             };
             let store = Arc::clone(&self.store);
             let shutdown = shutdown.clone();
+            let config = self.connection;
             connections.spawn(async move {
-                if let Err(error) = connection_handler(socket, store, shutdown).await {
+                if let Err(error) = connection_handler(socket, store, shutdown, config).await {
                     tracing::debug!(%peer, %error, "Redis connection closed with an error");
                 }
             });
@@ -108,7 +103,7 @@ impl RedisServer {
 
         drop(listener);
         shutdown.cancel();
-        let deadline = Instant::now() + SHUTDOWN_GRACE;
+        let deadline = Instant::now() + self.shutdown_grace;
         loop {
             match timeout_at(deadline, connections.join_next()).await {
                 Ok(Some(Ok(()))) => {}
@@ -128,6 +123,52 @@ impl RedisServer {
                 }
             }
         }
+        tokio::task::spawn_blocking(move || drop(self.store)).await?;
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+    use tokio::time::timeout;
+    use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn shutdown_closes_the_listener_and_idle_connections() -> color_eyre::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let shutdown = CancellationToken::new();
+        let server = RedisServer::new(ServerConfig::default())?;
+        let server_task = tokio::spawn(server.serve(listener, shutdown.clone()));
+
+        let mut client = TcpStream::connect(address).await?;
+        client.write_all(b"*1\r\n$4\r\nPING\r\n").await?;
+        let mut reply = [0; 7];
+        timeout(Duration::from_secs(3), client.read_exact(&mut reply)).await??;
+        assert_eq!(&reply, b"+PONG\r\n");
+
+        shutdown.cancel();
+        timeout(Duration::from_secs(3), server_task).await???;
+        assert_eq!(
+            timeout(Duration::from_secs(3), client.read(&mut reply)).await??,
+            0
+        );
+        assert!(TcpStream::connect(address).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn startup_failure_cancels_the_global_token() {
+        let shutdown = CancellationToken::new();
+        let config = ServerConfig {
+            listen_addr: String::new(),
+            ..ServerConfig::default()
+        };
+        assert!(RedisServer::start(config, shutdown.clone()).await.is_err());
+        assert!(shutdown.is_cancelled());
     }
 }

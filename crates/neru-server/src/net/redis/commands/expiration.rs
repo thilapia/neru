@@ -1,37 +1,74 @@
-use super::Reply;
-use super::Reply::{Error, Integer};
-use neru_store::{Store, Ttl};
-use std::num::NonZeroU64;
+use super::{Reply, error};
+use bytes::Bytes;
+use neru_resp2::{ExpireCondition, TimeUnit};
+use neru_store::{ExpireCondition as StoreCondition, Store, StoreError, Ttl};
+use std::time::{Duration, UNIX_EPOCH};
 
-pub(super) fn expire(store: &Store, key: &[u8], seconds: &[u8]) -> Reply<'static> {
-    let Some(seconds) = super::parse_integer(seconds) else {
-        return Error("ERR value is not an integer or out of range".into());
+/// Applies the typed expiration condition on the key's shard.
+pub(super) async fn expire(
+    store: &Store,
+    key: Bytes,
+    ttl: Duration,
+    unit: TimeUnit,
+    condition: ExpireCondition,
+) -> Reply {
+    let command = match unit {
+        TimeUnit::Seconds => "expire",
+        TimeUnit::Milliseconds => "pexpire",
     };
 
-    let Some(millis) = seconds.checked_mul(1000) else {
-        return Error("ERR invalid expire time in 'expire' command".into());
-    };
-
-    if millis <= 0 {
-        return Integer(i64::from(store.del(key)));
+    if !relative_deadline_fits(ttl) {
+        return error::store(StoreError::InvalidTtl, command);
     }
 
-    let now_ms = chrono::Utc::now().timestamp_millis().max(0);
-    let Some(deadline) = now_ms
-        .checked_add(millis)
-        .and_then(|deadline| NonZeroU64::new(deadline as u64))
-    else {
-        return Error("ERR invalid expire time in 'expire' command".into());
+    let condition = match condition {
+        ExpireCondition::Always => StoreCondition::Always,
+        ExpireCondition::NoExpiry => StoreCondition::NoExpiry,
+        ExpireCondition::HasExpiry => StoreCondition::HasExpiry,
+        ExpireCondition::Greater { require_expiry } => StoreCondition::Greater { require_expiry },
+        ExpireCondition::Less { require_expiry } => StoreCondition::Less { require_expiry },
     };
 
-    Integer(i64::from(store.expire_at(key, deadline)))
+    store
+        .expire_with_condition(key, ttl, condition)
+        .await
+        .map_or_else(
+            |error| error::store(error, command),
+            |applied| Reply::integer(i64::from(applied)),
+        )
 }
 
-pub(super) fn ttl(store: &Store, key: &[u8]) -> Reply<'static> {
-    Integer(match store.ttl(key) {
-        Ttl::Missing => -2,
-        Ttl::Persistent => -1,
-        // Round to the nearest second without overflowing on a u64 deadline.
-        Ttl::RemainingMillis(ms) => (ms / 1000 + u64::from(ms % 1000 >= 500)) as i64,
-    })
+/// Reports the shard's TTL in milliseconds or Redis-rounded seconds.
+pub(super) async fn ttl(store: &Store, key: Bytes, unit: TimeUnit) -> Reply {
+    let command = match unit {
+        TimeUnit::Seconds => "ttl",
+        TimeUnit::Milliseconds => "pttl",
+    };
+
+    store.ttl(key).await.map_or_else(
+        |error| error::store(error, command),
+        |ttl| {
+            let value = match ttl {
+                Ttl::Missing => -2,
+                Ttl::Persistent => -1,
+                Ttl::Remaining(time) => {
+                    let ms = time.as_millis();
+                    let remaining = match unit {
+                        TimeUnit::Milliseconds => ms,
+                        TimeUnit::Seconds => (ms + 500) / 1000,
+                    };
+
+                    i64::try_from(remaining).unwrap_or(i64::MAX)
+                }
+            };
+            Reply::integer(value)
+        },
+    )
+}
+
+/// Checks the signed Unix millisecond deadline imposed by the Redis protocol.
+pub(super) fn relative_deadline_fits(ttl: Duration) -> bool {
+    ttl.is_zero()
+        || UNIX_EPOCH.elapsed().unwrap_or_default().as_millis() + ttl.as_millis()
+            <= i64::MAX as u128
 }

@@ -16,15 +16,13 @@ neru-store = { workspace = true }
 futures-util = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
-tokio-stream = { workspace = true }
 
-# util
-chrono = { workspace = true }
+# types
+bytes = { workspace = true }
 
 # logging
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 # error handling
-thiserror = { workspace = true }
 color-eyre = { workspace = true }

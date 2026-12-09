@@ -1,186 +1,237 @@
+mod error;
 mod expiration;
 mod set;
-mod setex;
 
-use neru_resp2::codec::Decoder;
-use neru_resp2::{Command, CommandError, ConnectionCommand, Frame, GenericCommand, StringCommand};
-use neru_store::{Entry, Store};
-use std::borrow::Cow;
+use super::reply::Reply;
+use bytes::{Buf, Bytes};
+use neru_resp2::codec::CommandRequest;
+use neru_resp2::{CommandRanges, CommandValidationError};
+use neru_store::{SetExpiry, SetOptions, Store, StoreError};
+use std::ops::Range;
 
-/// A scalar reply that can borrow an echo or hold a store entry until encoding.
-pub(super) enum Reply<'a> {
-    SimpleString(&'static [u8]),
-    Error(Cow<'static, str>),
-    Integer(i64),
-    Null,
-    Echo(&'a [u8]),
-    Value(Entry),
-}
+/// Executes a validated frame on the appropriate shard and builds its reply.
+pub(super) async fn execute(
+    store: &Store,
+    request: Result<CommandRequest, CommandValidationError>,
+) -> Reply {
+    let (frame, command) = match request {
+        Ok(request) => request.into_parts(),
+        Err(error) => return error::validation(error),
+    };
 
-impl Reply<'_> {
-    /// Borrows a RESP2 view of the reply for the encoder.
-    pub(super) fn frame(&self) -> Frame<'_> {
-        match self {
-            Self::SimpleString(value) => Frame::SimpleString(value),
-            Self::Error(message) => Frame::Error(message.as_bytes()),
-            Self::Integer(value) => Frame::Integer(*value),
-            Self::Null => Frame::BulkString(None),
-            Self::Echo(message) => Frame::BulkString(Some(message)),
-            Self::Value(entry) => Frame::BulkString(Some(entry.value().as_ref())),
+    match command {
+        CommandRanges::Ping { message } => {
+            message.map_or(Reply::PONG, |range| Reply::echo(into_range(frame, range)))
         }
-    }
-}
-
-pub(super) fn execute<'a>(store: &Store, decoder: &Decoder, frame: Frame<'a>) -> Reply<'a> {
-    match Command::decode(decoder, frame) {
-        Ok(Command::Connection(ConnectionCommand::Ping { message })) => {
-            message.map_or(Reply::SimpleString(b"PONG"), Reply::Echo)
-        }
-        Ok(Command::String(StringCommand::Get { key })) => {
-            store.get(key).map_or(Reply::Null, Reply::Value)
-        }
-        Ok(Command::String(StringCommand::Set { key, value, px })) => {
-            set::execute(store, key, value, px)
-        }
-        Ok(Command::String(StringCommand::SetEx {
+        CommandRanges::Get { key } => store
+            .get(into_range(frame, key))
+            .await
+            .map_or_else(|error| error::store(error, "get"), Reply::value),
+        CommandRanges::Set {
             key,
-            seconds,
             value,
-        })) => setex::execute(store, key, seconds, value),
-        Ok(Command::Generic(GenericCommand::Del { keys })) => {
-            let deleted = keys.iter(decoder).filter(|key| store.del(key)).count();
-            Reply::Integer(deleted as i64)
+            expiry,
+            condition,
+            return_previous,
+        } => {
+            let options = set::options(expiry, condition, return_previous);
+            set::execute(store, frame, key, value, options, "set").await
         }
-        Ok(Command::Generic(GenericCommand::Expire { key, seconds })) => {
-            expiration::expire(store, key, seconds)
+        CommandRanges::SetEx { key, value, ttl } => {
+            let options = SetOptions {
+                expiry: SetExpiry::Relative(ttl),
+                ..SetOptions::default()
+            };
+            set::execute(store, frame, key, value, options, "setex").await
         }
-        Ok(Command::Generic(GenericCommand::Ttl { key })) => expiration::ttl(store, key),
-        Err(error) => Reply::Error(match error {
-            CommandError::ExpectedArray => "ERR expected an array of bulk strings".into(),
-            CommandError::ExpectedCommandName => "ERR expected a command name".into(),
-            CommandError::UnknownCommand => "ERR unknown command".into(),
-            CommandError::Syntax => "ERR syntax error".into(),
-            CommandError::InvalidArguments("set") => "ERR expected SET key value".into(),
-            CommandError::InvalidArguments(_) => format!("ERR {error}").into(),
-        }),
+        CommandRanges::Del { keys } => delete(store, frame, keys)
+            .await
+            .map_or_else(|error| error::store(error, "del"), Reply::integer),
+        CommandRanges::Expire {
+            key,
+            ttl,
+            unit,
+            condition,
+        } => expiration::expire(store, into_range(frame, key), ttl, unit, condition).await,
+        CommandRanges::Ttl { key, unit } => {
+            expiration::ttl(store, into_range(frame, key), unit).await
+        }
     }
 }
 
-#[cfg(test)]
-fn request(store: &Store, parts: &[&[u8]]) -> Vec<u8> {
-    use neru_resp2::codec::Encoder;
-    use std::{io::Write, num::NonZeroUsize};
-
-    let mut wire = Vec::new();
-    write!(wire, "*{}\r\n", parts.len()).unwrap();
-    for part in parts {
-        Encoder
-            .write_frame(Frame::BulkString(Some(part)), &mut wire)
-            .unwrap();
-    }
-    let decoder = Decoder::new(NonZeroUsize::new(wire.len()).unwrap());
-    let (frame, _) = decoder.peek(&wire).unwrap().unwrap();
-    let mut output = Vec::new();
-    Encoder
-        .write_frame(execute(store, &decoder, frame).frame(), &mut output)
-        .unwrap();
-    output
+/// Moves one `Bytes` handle to its validated subrange.
+fn into_range(mut frame: Bytes, range: Range<usize>) -> Bytes {
+    frame.advance(range.start);
+    frame.truncate(range.len());
+    frame
 }
 
-fn parse_integer(bytes: &[u8]) -> Option<i64> {
-    let text = std::str::from_utf8(bytes).ok()?;
-    let digits = text.strip_prefix('-').unwrap_or(text);
-    if text != "0" && (text.starts_with('+') || digits.starts_with('0')) {
-        return None;
+/// Deletes validated keys in order across shards, reusing the frame for the last key.
+async fn delete(
+    store: &Store,
+    frame: Bytes,
+    mut keys: Vec<Range<usize>>,
+) -> Result<i64, StoreError> {
+    let last = keys
+        .pop()
+        .expect("DEL validation requires at least one key");
+    let mut deleted = 0;
+
+    for key in keys {
+        deleted += i64::from(store.del(frame.slice(key)).await?);
     }
-    text.parse().ok()
+
+    deleted += i64::from(store.del(into_range(frame, last)).await?);
+
+    Ok(deleted)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::num::{NonZeroU64, NonZeroUsize};
+    use bytes::BytesMut;
+    use neru_resp2::{
+        Frame,
+        codec::{Encoder, TokioCommandCodec},
+    };
+    use neru_store::{StoreConfig, Ttl};
+    use std::{io::Write, num::NonZeroUsize, time::Duration};
+    use tokio_util::codec::Decoder;
 
-    #[test]
-    fn expire_and_ttl_handle_live_expired_and_missing_keys() {
-        let store = Store::new(NonZeroUsize::MIN, NonZeroU64::new(16).unwrap());
-        let key = b"k\x00\xff";
-        store.set(key, Entry::new([7u8], 0)).unwrap();
-        store.set("expired", Entry::new([8u8], 1)).unwrap();
+    async fn request(store: &Store, args: &[&[u8]]) -> Vec<u8> {
+        let mut wire = Vec::new();
+        write!(wire, "*{}\r\n", args.len()).unwrap();
 
-        assert_eq!(request(&store, &[b"TTL", key]), b":-1\r\n".as_slice());
-        assert_eq!(
-            request(&store, &[b"TTL", b"missing"]),
-            b":-2\r\n".as_slice()
-        );
-        assert_eq!(
-            request(&store, &[b"TTL", b"expired"]),
-            b":-2\r\n".as_slice()
-        );
-        assert_eq!(
-            request(&store, &[b"eXPiRe", key, b"60"]),
-            b":1\r\n".as_slice()
-        );
-        assert_eq!(request(&store, &[b"TTL", key]), b":60\r\n".as_slice());
-        assert_eq!(
-            request(&store, &[b"EXPIRE", key, b"30"]),
-            b":1\r\n".as_slice()
-        );
-        assert_eq!(request(&store, &[b"ttl", key]), b":30\r\n".as_slice());
-        assert_eq!(
-            request(&store, &[b"GET", key]),
-            b"$1\r\n\x07\r\n".as_slice()
-        );
-        assert_eq!(
-            request(&store, &[b"EXPIRE", b"expired", b"60"]),
-            b":0\r\n".as_slice()
-        );
-        assert_eq!(
-            request(&store, &[b"EXPIRE", b"missing", b"60"]),
-            b":0\r\n".as_slice()
-        );
-        assert_eq!(
-            request(&store, &[b"EXPIRE", key, b"0"]),
-            b":1\r\n".as_slice()
-        );
-        assert_eq!(request(&store, &[b"TTL", key]), b":-2\r\n".as_slice());
+        for arg in args {
+            Encoder
+                .write_frame(Frame::BulkString(Some(arg)), &mut wire)
+                .unwrap();
+        }
 
-        store.set(key, Entry::new([7u8], 0)).unwrap();
-        assert_eq!(
-            request(&store, &[b"EXPIRE", key, b"-1"]),
-            b":1\r\n".as_slice()
-        );
-        assert!(store.get(key).is_none());
+        let mut codec = TokioCommandCodec::new(NonZeroUsize::new(wire.len()).unwrap());
+        let decoded = codec
+            .decode(&mut BytesMut::from(wire.as_slice()))
+            .unwrap()
+            .unwrap();
+        execute(store, decoded).await.parts().concat()
     }
 
-    #[test]
-    fn expire_rejects_invalid_seconds_without_changing_the_key() {
-        let store = Store::new(NonZeroUsize::MIN, NonZeroU64::new(16).unwrap());
-        store.set("k", Entry::new([7u8], 0)).unwrap();
-        for seconds in [b"1.5".as_slice(), b"+1", b"9223372036854775808"] {
+    #[tokio::test]
+    async fn ttl_reports_both_units_and_distinguishes_persistent_and_missing_keys() {
+        let store = Store::start_configured(StoreConfig::default()).unwrap();
+        let key = b"k\x00\xff";
+        assert_eq!(request(&store, &[b"TTL", key]).await, b":-2\r\n");
+        assert_eq!(request(&store, &[b"SET", key, b"v"]).await, b"+OK\r\n");
+        assert_eq!(request(&store, &[b"PTTL", key]).await, b":-1\r\n");
+        assert_eq!(request(&store, &[b"EXPIRE", key, b"60"]).await, b":1\r\n");
+        assert_eq!(request(&store, &[b"TTL", key]).await, b":60\r\n");
+        let reply = request(&store, &[b"PTTL", key]).await;
+        let ms: u64 = std::str::from_utf8(&reply[1..reply.len() - 2])
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((59_000..=60_000).contains(&ms));
+        assert_eq!(request(&store, &[b"EXPIRE", key, b"-1"]).await, b":1\r\n");
+        assert_eq!(request(&store, &[b"TTL", key]).await, b":-2\r\n");
+        assert_eq!(request(&store, &[b"EXPIRE", key, b"60"]).await, b":0\r\n");
+    }
+
+    #[tokio::test]
+    async fn setex_and_px_replace_then_expire_binary_values() {
+        let store = Store::start_configured(StoreConfig::default()).unwrap();
+        let value = b"a\x00\xff";
+        assert_eq!(request(&store, &[b"SET", b"a", b"old"]).await, b"+OK\r\n");
+        assert_eq!(
+            request(&store, &[b"SETEX", b"a", b"1", value]).await,
+            b"+OK\r\n"
+        );
+        assert_eq!(
+            request(&store, &[b"SET", b"b", value, b"PX", b"750"]).await,
+            b"+OK\r\n"
+        );
+        assert_eq!(
+            request(&store, &[b"GET", b"a"]).await,
+            b"$3\r\na\x00\xff\r\n"
+        );
+        assert_eq!(
+            request(&store, &[b"GET", b"b"]).await,
+            b"$3\r\na\x00\xff\r\n"
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(request(&store, &[b"GET", b"a"]).await, b"$-1\r\n");
+        assert_eq!(request(&store, &[b"GET", b"b"]).await, b"$-1\r\n");
+    }
+
+    #[tokio::test]
+    async fn bad_expirations_preserve_the_old_value_and_deadline() {
+        let store = Store::start_configured(StoreConfig::default()).unwrap();
+        let key = b"k";
+        assert_eq!(
+            request(&store, &[b"SET", key, b"old", b"EX", b"60"]).await,
+            b"+OK\r\n"
+        );
+        let invalid_integer = b"-ERR value is not an integer or out of range\r\n";
+        for ttl in [
+            b"1.5".as_slice(),
+            b"+1",
+            b"01",
+            b"9223372036854775808",
+            b"\xff",
+        ] {
             assert_eq!(
-                request(&store, &[b"EXPIRE", b"k", seconds]),
-                b"-ERR value is not an integer or out of range\r\n".as_slice(),
+                request(&store, &[b"SETEX", key, ttl, b"new"]).await,
+                invalid_integer
+            );
+            assert_eq!(
+                request(&store, &[b"SET", key, b"new", b"PX", ttl]).await,
+                invalid_integer
+            );
+            assert_eq!(
+                request(&store, &[b"EXPIRE", key, ttl]).await,
+                invalid_integer
             );
         }
-        for seconds in [
+        for ttl in [
+            b"0".as_slice(),
+            b"-1",
+            b"9223372036854776",
+            b"9223372036854775",
+        ] {
+            assert_eq!(
+                request(&store, &[b"SETEX", key, ttl, b"new"]).await,
+                b"-ERR invalid expire time in 'setex' command\r\n"
+            );
+        }
+        for ttl in [b"0".as_slice(), b"-1", b"9223372036854775807"] {
+            assert_eq!(
+                request(&store, &[b"SET", key, b"new", b"PX", ttl]).await,
+                b"-ERR invalid expire time in 'set' command\r\n"
+            );
+        }
+        for ttl in [
             b"9223372036854776".as_slice(),
             b"-9223372036854776",
             b"9223372036854775",
         ] {
             assert_eq!(
-                request(&store, &[b"EXPIRE", b"k", seconds]),
-                b"-ERR invalid expire time in 'expire' command\r\n".as_slice(),
+                request(&store, &[b"EXPIRE", key, ttl]).await,
+                b"-ERR invalid expire time in 'expire' command\r\n"
             );
         }
         assert_eq!(
-            request(&store, &[b"EXPIRE", b"k"]),
-            b"-ERR wrong number or type of arguments for 'expire' command\r\n".as_slice()
+            request(&store, &[b"PEXPIRE", key, b"9223372036854775807"]).await,
+            b"-ERR invalid expire time in 'pexpire' command\r\n"
         );
         assert_eq!(
-            request(&store, &[b"TTL"]),
-            b"-ERR wrong number or type of arguments for 'ttl' command\r\n".as_slice()
+            request(&store, &[b"SET", key, b"new", b"PX"]).await,
+            b"-ERR syntax error\r\n"
         );
-        assert_eq!(request(&store, &[b"TTL", b"k"]), b":-1\r\n".as_slice());
+        assert_eq!(request(&store, &[b"GET", key]).await, b"$3\r\nold\r\n");
+        assert!(matches!(
+            store.ttl(Bytes::from_static(key)).await.unwrap(),
+            Ttl::Remaining(_)
+        ));
+        assert_eq!(request(&store, &[b"SET", key, b"new"]).await, b"+OK\r\n");
+        assert_eq!(request(&store, &[b"PTTL", key]).await, b":-1\r\n");
     }
 }
