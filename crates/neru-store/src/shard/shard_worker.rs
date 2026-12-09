@@ -2,13 +2,17 @@ use super::ShardCommand;
 use crate::StoreError;
 use crate::shard::shard_core::ShardCore;
 use crossfire::{RecvTimeoutError, Rx, mpsc};
+use std::num::NonZeroU64;
 use std::time::{Duration, Instant};
 
 const EXPIRATION_BATCH_LIMIT: usize = 64;
 const MAX_DEADLINE_WAIT: Duration = Duration::from_secs(60);
 
-pub(crate) fn run_shard(inbox: Rx<mpsc::Array<ShardCommand>>) {
-    let mut shard = ShardCore::new();
+pub(crate) fn run_shard(inbox: Rx<mpsc::Array<ShardCommand>>, byte_limit: NonZeroU64) {
+    run_shard_loop(inbox, ShardCore::new(byte_limit));
+}
+
+pub(super) fn run_shard_loop(inbox: Rx<mpsc::Array<ShardCommand>>, mut shard: ShardCore) {
     let clock = Instant::now();
 
     loop {
@@ -53,7 +57,7 @@ pub(crate) fn run_shard(inbox: Rx<mpsc::Array<ShardCommand>>) {
                         .ok_or(StoreError::InvalidTtl),
                 };
 
-                let result = expires_at.map(|expires_at| shard.set(key, value, expires_at));
+                let result = expires_at.and_then(|expires_at| shard.set(key, value, expires_at));
                 let _ = reply.try_send(result);
             }
             ShardCommand::Get { key, reply } => {
@@ -96,10 +100,9 @@ mod tests {
         let timeout = Duration::from_secs(2);
         let (sender, inbox) = mpsc::bounded_async_blocking(8);
         let sender = sender.into_blocking();
-        let worker = thread::spawn(move || run_shard(inbox));
+        let worker = thread::spawn(move || run_shard(inbox, NonZeroU64::MAX));
 
         let value = Bytes::from(vec![0, 255, 42]);
-        let original_ptr = value.as_ptr();
 
         let (applied, completion) = spsc::bounded_blocking_async(1);
         assert!(
@@ -145,6 +148,5 @@ mod tests {
         worker.join().unwrap();
 
         assert_eq!(lease.as_ref(), &[0, 255, 42]);
-        assert_eq!(lease.as_ref().as_ptr(), original_ptr);
     }
 }

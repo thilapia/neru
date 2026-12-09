@@ -10,4 +10,7 @@ pub enum StoreError {
 
     #[error("the TTL must be positive and its deadline must be representable")]
     InvalidTtl,
+
+    #[error("the shard byte limit was reached")]
+    MemoryLimitReached,
 }

@@ -1,28 +1,56 @@
+use super::budget::ShardBudget;
 use crate::shard::ExpirationIndex;
-use crate::storage::Ttl;
-use crate::{Entry, ReadLease};
+use crate::storage::{ChargedBacking, Ttl};
+use crate::{Entry, ReadLease, StoreError};
 use ahash::RandomState;
 use bytes::Bytes;
 use std::collections::HashMap;
+use std::num::NonZeroU64;
 use std::time::Duration;
 
 /// All the entries owned by a single shard.
 pub(crate) struct ShardCore {
     entries: HashMap<Bytes, Entry, RandomState>,
     expirations: ExpirationIndex,
+    budget: ShardBudget,
 }
 
 impl ShardCore {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(byte_limit: NonZeroU64) -> Self {
         Self {
             entries: HashMap::with_hasher(RandomState::new()),
             expirations: ExpirationIndex::default(),
+            budget: ShardBudget::new(byte_limit),
         }
     }
 
     /// Create or update an entry in the shard.
-    pub(crate) fn set(&mut self, key: Bytes, value: Bytes, expires_at: Option<Duration>) {
+    pub(crate) fn set(
+        &mut self,
+        key: Bytes,
+        value: Bytes,
+        expires_at: Option<Duration>,
+    ) -> Result<(), StoreError> {
         let existing = self.entries.get_key_value(key.as_ref());
+        let new_key_bytes = if existing.is_none() {
+            key.len() as u64
+        } else {
+            0
+        };
+        let required = new_key_bytes
+            .checked_add(value.len() as u64)
+            .ok_or(StoreError::MemoryLimitReached)?;
+
+        if !self.budget.try_reserve(required) {
+            return Err(StoreError::MemoryLimitReached);
+        }
+
+        let key = if existing.is_some() {
+            key
+        } else {
+            ChargedBacking::copy_from_slice(key.as_ref(), self.budget.returned())
+        };
+        let value = ChargedBacking::copy_from_slice(value.as_ref(), self.budget.returned());
 
         if let Some((stored_key, entry)) = existing
             && let Some(old_deadline) = entry.deadline()
@@ -37,6 +65,7 @@ impl ShardCore {
 
         self.entries
             .insert(key, Entry::with_deadline(value, expires_at));
+        Ok(())
     }
 
     /// Get a read lease for a value, if the key is present and the TTL has not expired.
@@ -119,15 +148,19 @@ mod tests {
 
     #[test]
     fn replacing_a_binary_key_preserves_an_earlier_lease() {
-        let mut shard = ShardCore::new();
+        let mut shard = ShardCore::new(NonZeroU64::MAX);
         let key = b"\x00\xff";
 
         assert!(shard.get(key, Duration::ZERO).is_none());
 
-        shard.set(Bytes::from_static(key), Bytes::from_static(b"first"), None);
+        shard
+            .set(Bytes::from_static(key), Bytes::from_static(b"first"), None)
+            .unwrap();
         let earlier = shard.get(key, Duration::ZERO).unwrap();
 
-        shard.set(Bytes::from_static(key), Bytes::from_static(b"second"), None);
+        shard
+            .set(Bytes::from_static(key), Bytes::from_static(b"second"), None)
+            .unwrap();
 
         assert_eq!(shard.get(key, Duration::ZERO).unwrap().as_ref(), b"second");
         assert_eq!(earlier.as_ref(), b"first");
@@ -135,11 +168,13 @@ mod tests {
 
     #[test]
     fn a_key_is_absent_at_its_deadline_but_an_earlier_lease_survives() {
-        let mut shard = ShardCore::new();
+        let mut shard = ShardCore::new(NonZeroU64::MAX);
         let key = Bytes::from_static(b"session");
         let deadline = Duration::from_secs(10);
 
-        shard.set(key.clone(), Bytes::from_static(b"token"), Some(deadline));
+        shard
+            .set(key.clone(), Bytes::from_static(b"token"), Some(deadline))
+            .unwrap();
 
         let before = deadline - Duration::from_millis(1);
         let lease = shard.get(&key, before).unwrap();
@@ -156,12 +191,14 @@ mod tests {
 
     #[test]
     fn expire_replaces_a_live_deadline_without_reviving_an_expired_key() {
-        let mut shard = ShardCore::new();
+        let mut shard = ShardCore::new(NonZeroU64::MAX);
         let key = Bytes::from_static(b"session");
         let original = Duration::from_secs(10);
         let replacement = Duration::from_secs(20);
 
-        shard.set(key.clone(), Bytes::from_static(b"value"), Some(original));
+        shard
+            .set(key.clone(), Bytes::from_static(b"value"), Some(original))
+            .unwrap();
 
         assert!(shard.expire_at(&key, Duration::from_secs(5), replacement));
         assert_eq!(
@@ -175,19 +212,25 @@ mod tests {
 
     #[test]
     fn purge_is_bounded_and_preserves_an_overwrite_without_ttl() {
-        let mut shard = ShardCore::new();
+        let mut shard = ShardCore::new(NonZeroU64::MAX);
         let deadline = Duration::from_secs(5);
         let key = Bytes::from_static(b"overwritten");
 
-        shard.set(key.clone(), Bytes::from_static(b"old"), Some(deadline));
-        shard.set(key.clone(), Bytes::from_static(b"new"), None);
+        shard
+            .set(key.clone(), Bytes::from_static(b"old"), Some(deadline))
+            .unwrap();
+        shard
+            .set(key.clone(), Bytes::from_static(b"new"), None)
+            .unwrap();
 
         for due_key in [b"a", b"b"] {
-            shard.set(
-                Bytes::from_static(due_key),
-                Bytes::from_static(b"due"),
-                Some(deadline),
-            );
+            shard
+                .set(
+                    Bytes::from_static(due_key),
+                    Bytes::from_static(b"due"),
+                    Some(deadline),
+                )
+                .unwrap();
         }
 
         assert_eq!(shard.purge_expired(deadline, 1), 1);
@@ -197,5 +240,61 @@ mod tests {
         assert_eq!(shard.entries.len(), 1);
 
         assert_eq!(shard.get(&key, deadline).unwrap().as_ref(), b"new");
+    }
+
+    #[test]
+    fn rejected_overwrite_keeps_the_value_and_expiration() {
+        let mut shard = ShardCore::new(NonZeroU64::new(6).unwrap());
+        let key = Bytes::from_static(b"k");
+        let deadline = Duration::from_secs(5);
+        shard
+            .set(key.clone(), Bytes::from_static(b"first"), Some(deadline))
+            .unwrap();
+
+        assert!(matches!(
+            shard.set(key.clone(), Bytes::from_static(b"next"), None),
+            Err(StoreError::MemoryLimitReached)
+        ));
+        assert_eq!(shard.get(&key, Duration::ZERO).unwrap().as_ref(), b"first");
+        assert_eq!(shard.ttl(&key, Duration::ZERO), Ttl::Remaining(deadline));
+        assert_eq!(shard.purge_expired(deadline, 1), 1);
+    }
+
+    #[test]
+    fn idle_worker_releases_the_charged_key_and_value() {
+        use crate::shard::{ShardCommand, shard_worker::run_shard_loop};
+        use crossfire::{mpsc, spsc};
+        use std::{sync::atomic::Ordering, thread, time::Instant};
+
+        let shard = ShardCore::new(NonZeroU64::new(6).unwrap());
+        let returned = shard.budget.returned();
+        let (sender, inbox) = mpsc::bounded_blocking(1);
+        let worker = thread::spawn(move || run_shard_loop(inbox, shard));
+        let (reply, completion) = spsc::bounded_blocking(1);
+        let timeout = Duration::from_secs(2);
+
+        assert!(
+            sender
+                .send_timeout(
+                    ShardCommand::Set {
+                        key: Bytes::from_static(b"k"),
+                        value: Bytes::from_static(b"hello"),
+                        ttl: Some(Duration::from_millis(20)),
+                        reply,
+                    },
+                    timeout
+                )
+                .is_ok()
+        );
+        completion.recv_timeout(timeout).unwrap().unwrap();
+
+        let start = Instant::now();
+        while returned.load(Ordering::Relaxed) < 6 && start.elapsed() < timeout {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(returned.load(Ordering::Relaxed), 6);
+
+        drop(sender);
+        worker.join().unwrap();
     }
 }

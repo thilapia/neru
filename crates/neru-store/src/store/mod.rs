@@ -31,9 +31,11 @@ impl Store {
 
         for index in 0..shard_count.get() {
             let (sender, receiver) = mpsc::bounded_async_blocking(queue_depth.get());
+            let byte_limit = config.byte_limit_per_shard;
+
             let worker = thread::Builder::new()
                 .name(format!("neru-shard-{index}"))
-                .spawn(move || run_shard(receiver))?;
+                .spawn(move || run_shard(receiver, byte_limit))?;
 
             store.inboxes.push(sender);
             store.workers.push(worker);
@@ -132,6 +134,7 @@ impl Drop for Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::num::NonZeroU64;
 
     #[tokio::test]
     async fn one_store_can_read_and_write_keys_on_different_shards() {
@@ -232,38 +235,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn idle_shard_releases_expired_backing() {
-        struct NotifyOnDrop(Option<tokio::sync::oneshot::Sender<()>>);
+    async fn deleted_value_stays_charged_until_its_lease_drops() {
+        let store = Store::start(
+            StoreConfig {
+                byte_limit_per_shard: NonZeroU64::new(6).unwrap(),
+                ..StoreConfig::default()
+            },
+            NonZeroUsize::MIN,
+        )
+        .unwrap();
+        let key = Bytes::from_static(b"k");
+        let value = Bytes::from_static(b"hello");
 
-        impl AsRef<[u8]> for NotifyOnDrop {
-            fn as_ref(&self) -> &[u8] {
-                b"temporary"
-            }
-        }
+        store.set(key.clone(), value.clone()).await.unwrap();
+        let lease = store.get(key.clone()).await.unwrap().unwrap();
+        assert!(store.del(key.clone()).await.unwrap());
 
-        impl Drop for NotifyOnDrop {
-            fn drop(&mut self) {
-                if let Some(sender) = self.0.take() {
-                    let _ = sender.send(());
-                }
-            }
-        }
+        assert!(matches!(
+            store.set(key.clone(), value.clone()).await,
+            Err(StoreError::MemoryLimitReached)
+        ));
+        assert_eq!(lease.as_ref(), b"hello");
 
-        let store = Store::start(StoreConfig::default(), NonZeroUsize::MIN).unwrap();
-        let (released, notification) = tokio::sync::oneshot::channel();
+        drop(lease);
 
-        store
-            .set_with_ttl(
-                Bytes::from_static(b"session"),
-                Bytes::from_owner(NotifyOnDrop(Some(released))),
-                Duration::from_millis(20),
-            )
-            .await
-            .unwrap();
-
-        tokio::time::timeout(Duration::from_secs(2), notification)
-            .await
-            .expect("the idle worker should release the expired value")
-            .expect("the backing owner should send the notification");
+        store.set(key, value).await.unwrap();
     }
 }
