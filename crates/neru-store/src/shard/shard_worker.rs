@@ -1,4 +1,5 @@
 use super::ShardCommand;
+use crate::StoreError;
 use crate::shard::shard_core::ShardCore;
 use crossfire::{Rx, mpsc};
 use std::time::Instant;
@@ -9,9 +10,25 @@ pub(crate) fn run_shard(inbox: Rx<mpsc::Array<ShardCommand>>) {
 
     while let Ok(command) = inbox.recv() {
         match command {
-            ShardCommand::Set { key, value, reply } => {
-                shard.set(key, value, None);
-                let _ = reply.try_send(());
+            ShardCommand::Set {
+                key,
+                value,
+                ttl,
+                reply,
+            } => {
+                let expires_at = match ttl {
+                    None => Ok(None),
+                    Some(ttl) if ttl.is_zero() => Err(StoreError::InvalidTtl),
+                    Some(ttl) => clock
+                        .elapsed()
+                        .checked_add(ttl)
+                        .map(Some)
+                        .ok_or(StoreError::InvalidTtl),
+                };
+
+                let result = expires_at.map(|expires_at| shard.set(key, value, expires_at));
+
+                let _ = reply.try_send(result);
             }
             ShardCommand::Get { key, reply } => {
                 let result = shard.get(key.as_ref(), clock.elapsed());
@@ -51,6 +68,7 @@ mod tests {
                     ShardCommand::Set {
                         key: Bytes::from_static(b"k"),
                         value,
+                        ttl: None,
                         reply: applied,
                     },
                     timeout,
@@ -61,7 +79,8 @@ mod tests {
         completion
             .into_blocking()
             .recv_timeout(timeout)
-            .expect("shard should acknowledge SET");
+            .expect("shard should acknowledge SET")
+            .expect("shard should apply SET");
 
         let (reply, response) = spsc::bounded_blocking_async(1);
         assert!(

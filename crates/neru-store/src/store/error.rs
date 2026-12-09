@@ -7,4 +7,7 @@ pub enum StoreError {
 
     #[error("the shard stopped before delivering a reply")]
     ReplyLost,
+
+    #[error("the TTL must be positive and its deadline must be representable")]
+    InvalidTtl,
 }

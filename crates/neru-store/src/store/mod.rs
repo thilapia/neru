@@ -10,6 +10,7 @@ use crossfire::{MAsyncTx, Tx, mpsc, spsc};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::Duration;
 use std::{io, thread};
 
 pub struct Store {
@@ -42,9 +43,18 @@ impl Store {
 
     /// Stores a value and waits for the shard to acknowledge the write.
     pub async fn set(&self, key: Bytes, value: Bytes) -> Result<(), StoreError> {
-        let shard = self.router.shard_index(key.as_ref());
-        self.submit(shard, |reply| ShardCommand::Set { key, value, reply })
-            .await
+        self.submit_set(key, value, None).await
+    }
+
+    /// Stores a value with a expiration time (TTL) and waits for the shard to acknowledge the
+    /// write.
+    pub async fn set_with_ttl(
+        &self,
+        key: Bytes,
+        value: Bytes,
+        ttl: Duration,
+    ) -> Result<(), StoreError> {
+        self.submit_set(key, value, Some(ttl)).await
     }
 
     /// Returns a lease for the value if the key exists.
@@ -74,6 +84,23 @@ impl Store {
             .map_err(|_| StoreError::InboxClosed)?;
 
         completion.recv().await.map_err(|_| StoreError::ReplyLost)
+    }
+
+    async fn submit_set(
+        &self,
+        key: Bytes,
+        value: Bytes,
+        ttl: Option<Duration>,
+    ) -> Result<(), StoreError> {
+        let shard = self.router.shard_index(key.as_ref());
+
+        self.submit(shard, |reply| ShardCommand::Set {
+            key,
+            value,
+            ttl,
+            reply,
+        })
+        .await?
     }
 }
 
@@ -137,5 +164,31 @@ mod tests {
         assert!(store.get(key.clone()).await.unwrap().is_none());
         assert!(!store.del(key).await.unwrap());
         assert_eq!(lease.as_ref(), &[0, 255, 42]);
+    }
+
+    #[tokio::test]
+    async fn invalid_ttl_preserves_the_current_value() {
+        let store = Store::start(StoreConfig::default(), NonZeroUsize::MIN).unwrap();
+        let key = Bytes::from_static(b"session");
+
+        store
+            .set_with_ttl(
+                key.clone(),
+                Bytes::from_static(b"original"),
+                Duration::from_secs(60),
+            )
+            .await
+            .unwrap();
+
+        let result = store
+            .set_with_ttl(
+                key.clone(),
+                Bytes::from_static(b"replacement"),
+                Duration::ZERO,
+            )
+            .await;
+
+        assert!(matches!(result, Err(StoreError::InvalidTtl)));
+        assert_eq!(store.get(key).await.unwrap().unwrap().as_ref(), b"original");
     }
 }

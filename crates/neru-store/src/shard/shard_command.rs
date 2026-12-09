@@ -1,13 +1,15 @@
-use crate::ReadLease;
+use crate::{ReadLease, StoreError};
 use bytes::Bytes;
 use crossfire::{Tx, spsc};
+use std::time::Duration;
 
 /// Commands that can be executed against a shard.
 pub(crate) enum ShardCommand {
     Set {
         key: Bytes,
         value: Bytes,
-        reply: Tx<spsc::Array<()>>,
+        ttl: Option<Duration>,
+        reply: Tx<spsc::Array<Result<(), StoreError>>>,
     },
     Get {
         key: Bytes,
