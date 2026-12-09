@@ -593,7 +593,6 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "ahash",
  "bytes",
- "chrono",
  "crossfire",
  "event-listener",
  "serde",

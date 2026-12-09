@@ -8,6 +8,9 @@ repository.workspace = true
 categories.workspace = true
 
 [dependencies]
+# async
+event-listener = { workspace = true }
+
 # sync
 crossfire = { workspace = true }
 
@@ -18,12 +21,10 @@ serde = { workspace = true }
 bytes = { workspace = true }
 
 # util
-chrono = { workspace = true }
 ahash = { workspace = true }
 
 # error handling
 thiserror = { workspace = true }
-event-listener = "5.4"
 
 [dev-dependencies]
 tokio = { workspace = true }
