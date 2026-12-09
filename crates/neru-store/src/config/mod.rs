@@ -16,6 +16,12 @@ pub struct StoreConfig {
 
     /// Maximum expired entries removed in one maintenance or admission pass.
     pub expiration_batch_limit: NonZeroUsize,
+
+    /// Policy for live entries when reclamation of expired entries is insufficient.
+    pub eviction_policy: EvictionPolicy,
+
+    /// Maximum CLOCK slots visited during one write admission.
+    pub eviction_scan_limit: NonZeroUsize,
 }
 
 impl Default for StoreConfig {
@@ -25,6 +31,11 @@ impl Default for StoreConfig {
             byte_limit_per_shard: NonZeroU64::new(64 * 1024 * 1024).unwrap(),
             queue_depth: NonZeroUsize::new(64).unwrap(),
             expiration_batch_limit: NonZeroUsize::new(64).unwrap(),
+            eviction_policy: EvictionPolicy::default(),
+            eviction_scan_limit: NonZeroUsize::new(128).unwrap(),
         }
     }
 }
+mod eviction_policy;
+
+pub use eviction_policy::EvictionPolicy;

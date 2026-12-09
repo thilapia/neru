@@ -1,7 +1,8 @@
 use super::budget::ShardBudget;
+use super::clock::Clock;
 use crate::shard::ExpirationIndex;
 use crate::storage::{ChargedBacking, Ttl};
-use crate::{Entry, ReadLease, ShardStats, StoreConfig, StoreError};
+use crate::{Entry, EvictionPolicy, ReadLease, ShardStats, StoreConfig, StoreError};
 use ahash::RandomState;
 use bytes::Bytes;
 use std::collections::HashMap;
@@ -20,6 +21,9 @@ pub(crate) struct ShardCore {
 
     /// Maximum entries removed by a single expiration pass.
     expiration_batch_limit: usize,
+
+    /// Second-chance state for shards configured to evict live keys.
+    clock: Option<Clock>,
 }
 
 impl ShardCore {
@@ -30,6 +34,10 @@ impl ShardCore {
             expirations: ExpirationIndex::default(),
             budget: ShardBudget::new(config.byte_limit_per_shard),
             expiration_batch_limit: config.expiration_batch_limit.get(),
+            clock: match config.eviction_policy {
+                EvictionPolicy::NoEviction => None,
+                EvictionPolicy::Clock => Some(Clock::new(config.eviction_scan_limit)),
+            },
         }
     }
 
@@ -38,7 +46,7 @@ impl ShardCore {
         self.purge_expired(now, self.expiration_batch_limit);
     }
 
-    /// Creates or updates an entry, with one bounded purge on admission failure.
+    /// Creates or updates an entry, reclaiming expired entries before optional live eviction.
     pub(crate) fn set(
         &mut self,
         key: Bytes,
@@ -57,8 +65,10 @@ impl ShardCore {
             self.purge_due(now);
 
             existing = self.entries.get_key_value(key.as_ref());
-            if !self.budget.try_reserve(required(existing.is_none())?) {
-                return Err(StoreError::MemoryLimitReached);
+            let bytes = required(existing.is_none())?;
+            if !self.budget.try_reserve(bytes) {
+                self.evict_for_write(key.as_ref(), bytes, now)?;
+                existing = self.entries.get_key_value(key.as_ref());
             }
         }
 
@@ -67,6 +77,7 @@ impl ShardCore {
         } else {
             ChargedBacking::copy_from_slice(key.as_ref(), self.budget.returned())
         };
+
         let value = ChargedBacking::copy_from_slice(value.as_ref(), self.budget.returned());
 
         if let Some((stored_key, entry)) = existing
@@ -80,22 +91,76 @@ impl ShardCore {
             self.expirations.insert(deadline, indexed_key.clone());
         }
 
-        self.entries
-            .insert(key, Entry::with_deadline(value, expires_at));
+        let mut replacement = Entry::with_deadline(value, expires_at);
+        if let Some(clock) = &mut self.clock {
+            replacement.clock_slot = Some(match existing.and_then(|(_, entry)| entry.clock_slot) {
+                Some(slot) => {
+                    clock.touch(slot);
+                    slot
+                }
+                None => clock.insert(key.clone()),
+            });
+        }
+        self.entries.insert(key, replacement);
+        Ok(())
+    }
+
+    /// Reserves a failed write by removing a complete plan of reclaimable live keys.
+    fn evict_for_write(&mut self, key: &[u8], bytes: u64, now: Duration) -> Result<(), StoreError> {
+        if self.next_deadline().is_some_and(|deadline| deadline <= now) {
+            return Err(StoreError::MemoryLimitReached);
+        }
+
+        let clock = self.clock.as_mut().ok_or(StoreError::MemoryLimitReached)?;
+        let (charged, limit) = self.budget.usage();
+        if bytes > limit {
+            return Err(StoreError::MemoryLimitReached);
+        }
+
+        let needed = bytes.saturating_sub(limit - charged);
+        let victims = clock
+            .plan(needed, |candidate| {
+                if candidate == key {
+                    return None;
+                }
+                let entry = self.entries.get(candidate)?;
+                if entry.has_outstanding_leases() {
+                    return None;
+                }
+                let size = candidate.len() as u64 + entry.value_len() as u64;
+                (size != 0).then_some(size)
+            })
+            .ok_or(StoreError::MemoryLimitReached)?;
+
+        for victim in victims {
+            self.del(victim.as_ref(), now);
+        }
+
+        assert!(
+            self.budget.try_reserve(bytes),
+            "eviction plans must release enough backing for the write"
+        );
+
         Ok(())
     }
 
     /// Get a read lease for a value, if the key is present and the TTL has not expired.
-    pub(crate) fn get(&self, key: &[u8], now: Duration) -> Option<ReadLease> {
-        self.entries
+    pub(crate) fn get(&mut self, key: &[u8], now: Duration) -> Option<ReadLease> {
+        let entry = self
+            .entries
             .get(key)
-            .filter(|entry| entry.is_live_at(now))
-            .map(Entry::lease)
+            .filter(|entry| entry.is_live_at(now))?;
+
+        if let (Some(clock), Some(slot)) = (&mut self.clock, entry.clock_slot) {
+            clock.touch(slot);
+        }
+
+        Some(entry.lease())
     }
 
     /// Deletes an existing value associated with a key.
     pub(crate) fn del(&mut self, key: &[u8], now: Duration) -> bool {
-        let Some(entry) = self.entries.remove(key) else {
+        let Some(entry) = self.remove_resident(key) else {
             return false;
         };
 
@@ -104,6 +169,22 @@ impl ShardCore {
         }
 
         entry.is_live_at(now)
+    }
+
+    /// Removes a map entry and keeps the CLOCK slot indices current.
+    fn remove_resident(&mut self, key: &[u8]) -> Option<Entry> {
+        let entry = self.entries.remove(key)?;
+
+        if let (Some(clock), Some(slot)) = (&mut self.clock, entry.clock_slot)
+            && let Some(moved_key) = clock.remove(slot)
+        {
+            self.entries
+                .get_mut(moved_key)
+                .expect("moved CLOCK slots must have a resident entry")
+                .clock_slot = Some(slot);
+        }
+
+        Some(entry)
     }
 
     /// Read the TTL for an entry.
@@ -145,7 +226,7 @@ impl ShardCore {
                 break;
             };
 
-            let entry = self.entries.remove(key.as_ref());
+            let entry = self.remove_resident(key.as_ref());
             debug_assert_eq!(entry.as_ref().and_then(Entry::deadline), Some(deadline));
             removed += usize::from(entry.is_some());
         }
@@ -180,6 +261,56 @@ mod tests {
             byte_limit_per_shard,
             ..StoreConfig::default()
         })
+    }
+
+    #[test]
+    fn clock_scan_limit_defers_a_recently_read_victim() {
+        let mut shard = ShardCore::with_config(StoreConfig {
+            byte_limit_per_shard: NonZeroU64::new(2).unwrap(),
+            eviction_policy: EvictionPolicy::Clock,
+            eviction_scan_limit: std::num::NonZeroUsize::MIN,
+            ..StoreConfig::default()
+        });
+        let key = Bytes::from_static(b"a");
+        let incoming = Bytes::from_static(b"b");
+        let value = Bytes::from_static(b"x");
+        let now = Duration::ZERO;
+
+        shard.set(key.clone(), value.clone(), None, now).unwrap();
+        drop(shard.get(&key, now).unwrap());
+        assert!(matches!(
+            shard.set(incoming.clone(), value.clone(), None, now),
+            Err(StoreError::MemoryLimitReached)
+        ));
+        assert_eq!(shard.stats().resident_entries, 1);
+
+        shard.set(incoming, value, None, now).unwrap();
+        assert!(shard.get(&key, now).is_none());
+    }
+
+    #[test]
+    fn clock_does_not_count_the_overwrite_target_as_a_victim() {
+        let mut shard = ShardCore::with_config(StoreConfig {
+            byte_limit_per_shard: NonZeroU64::new(5).unwrap(),
+            eviction_policy: EvictionPolicy::Clock,
+            ..StoreConfig::default()
+        });
+        let target = Bytes::from_static(b"a");
+        let other = Bytes::from_static(b"b");
+        let now = Duration::ZERO;
+        shard
+            .set(target.clone(), Bytes::from_static(b"xx"), None, now)
+            .unwrap();
+        shard
+            .set(other.clone(), Bytes::from_static(b"x"), None, now)
+            .unwrap();
+
+        assert!(matches!(
+            shard.set(target.clone(), Bytes::from_static(b"xxx"), None, now),
+            Err(StoreError::MemoryLimitReached)
+        ));
+        assert_eq!(shard.get(&target, now).unwrap().as_ref(), b"xx");
+        assert!(shard.get(&other, now).is_some());
     }
 
     #[test]

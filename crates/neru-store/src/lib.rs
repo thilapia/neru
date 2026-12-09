@@ -9,6 +9,6 @@ mod shard;
 mod storage;
 mod store;
 
-pub use config::StoreConfig;
+pub use config::{EvictionPolicy, StoreConfig};
 pub use storage::{Entry, ReadLease};
 pub use store::{ShardStats, Store, StoreError};

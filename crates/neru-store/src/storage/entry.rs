@@ -11,6 +11,9 @@ pub struct Entry {
 
     /// Deadline on the owning shard's elapsed clock, or no expiration.
     expires_at: Option<Duration>,
+
+    /// Index of the key in the owning shard's CLOCK ring, if enabled.
+    pub(crate) clock_slot: Option<usize>,
 }
 
 impl Entry {
@@ -25,10 +28,6 @@ impl Entry {
     }
 
     /// Reports whether any read lease shares this entry's value handle.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by the upcoming eviction policy")
-    )]
     pub(crate) fn has_outstanding_leases(&self) -> bool {
         Arc::strong_count(&self.value) > 1
     }
@@ -39,7 +38,13 @@ impl Entry {
         Self {
             value: Arc::new(value),
             expires_at,
+            clock_slot: None,
         }
+    }
+
+    /// Returns the size of the immutable value payload.
+    pub(crate) fn value_len(&self) -> usize {
+        self.value.len()
     }
 
     /// Validate if an entry is alive at a certain moment in time.

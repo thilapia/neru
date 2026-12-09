@@ -277,6 +277,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn clock_gives_a_recently_read_key_a_second_chance() {
+        let store = Store::start_configured(StoreConfig {
+            byte_limit_per_shard: NonZeroU64::new(4).unwrap(),
+            eviction_policy: crate::EvictionPolicy::Clock,
+            ..StoreConfig::default()
+        })
+        .unwrap();
+        let first = Bytes::from_static(b"a");
+        let second = Bytes::from_static(b"b");
+        let third = Bytes::from_static(b"c");
+        let fourth = Bytes::from_static(b"d");
+        let value = Bytes::from_static(b"x");
+
+        store.set(first.clone(), value.clone()).await.unwrap();
+        store.set(second.clone(), value.clone()).await.unwrap();
+        store.set(third.clone(), value.clone()).await.unwrap();
+        assert!(store.get(first).await.unwrap().is_none());
+
+        drop(store.get(second.clone()).await.unwrap().unwrap());
+        store.set(fourth, value).await.unwrap();
+
+        assert!(store.get(second).await.unwrap().is_some());
+        assert!(store.get(third).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn clock_keeps_all_live_keys_when_the_write_cannot_fit() {
+        let store = Store::start_configured(StoreConfig {
+            byte_limit_per_shard: NonZeroU64::new(6).unwrap(),
+            eviction_policy: crate::EvictionPolicy::Clock,
+            ..StoreConfig::default()
+        })
+        .unwrap();
+        let first = Bytes::from_static(b"a");
+        let second = Bytes::from_static(b"b");
+        let incoming = Bytes::from_static(b"c");
+        let value = Bytes::from_static(b"xx");
+        store.set(first.clone(), value.clone()).await.unwrap();
+        store.set(second.clone(), value).await.unwrap();
+        let lease = store.get(first.clone()).await.unwrap().unwrap();
+
+        assert!(matches!(
+            store
+                .set(incoming.clone(), Bytes::from_static(b"xxx"))
+                .await,
+            Err(StoreError::MemoryLimitReached)
+        ));
+        assert!(store.get(first.clone()).await.unwrap().is_some());
+        assert!(store.get(second.clone()).await.unwrap().is_some());
+        assert!(store.get(incoming.clone()).await.unwrap().is_none());
+        assert_eq!(lease.as_ref(), b"xx");
+
+        drop(lease);
+        store
+            .set(incoming, Bytes::from_static(b"xxx"))
+            .await
+            .unwrap();
+        assert!(store.get(first).await.unwrap().is_none());
+        assert!(store.get(second).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn deleting_a_key_preserves_an_earlier_lease() {
         let store = Store::start(StoreConfig::default(), NonZeroUsize::MIN).unwrap();
         let key = Bytes::from_static(b"\x00\xff");

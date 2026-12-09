@@ -1,4 +1,6 @@
 mod budget;
+mod clock;
+mod clock_slot;
 mod expiration_index;
 mod shard_command;
 mod shard_core;
