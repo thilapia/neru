@@ -8,19 +8,15 @@ repository.workspace = true
 categories.workspace = true
 
 [dependencies]
-ahash = "0.8"
+# serialization
+serde = { workspace = true }
+
 # types
 bytes = { workspace = true }
 
 # util
 chrono = { workspace = true }
+ahash = { workspace = true }
 
 # error handling
 thiserror = { workspace = true }
-
-[dev-dependencies]
-criterion = "0.8.2"
-
-[[bench]]
-name = "raw_store"
-harness = false
