@@ -1,4 +1,5 @@
 mod config;
+mod dispatch;
 mod shard;
 mod storage;
 
