@@ -1,3 +1,4 @@
+mod expiration_index;
 mod shard_command;
 mod shard_core;
 mod shard_worker;
