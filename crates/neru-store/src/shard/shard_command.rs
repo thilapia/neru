@@ -13,4 +13,8 @@ pub(crate) enum ShardCommand {
         key: Bytes,
         reply: Tx<spsc::Array<Option<ReadLease>>>,
     },
+    Del {
+        key: Bytes,
+        reply: Tx<spsc::Array<bool>>,
+    },
 }

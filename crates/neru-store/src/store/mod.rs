@@ -54,6 +54,13 @@ impl Store {
             .await
     }
 
+    /// Removes a key and returns whether it was present.
+    pub async fn del(&self, key: Bytes) -> Result<bool, StoreError> {
+        let shard = self.router.shard_index(key.as_ref());
+        self.submit(shard, |reply| ShardCommand::Del { key, reply })
+            .await
+    }
+
     async fn submit<T: Send + 'static>(
         &self,
         shard: usize,
@@ -113,5 +120,22 @@ mod tests {
 
         assert_eq!(store.get(first).await.unwrap().unwrap().as_ref(), b"a");
         assert_eq!(store.get(second).await.unwrap().unwrap().as_ref(), b"b");
+    }
+
+    #[tokio::test]
+    async fn deleting_a_key_preserves_an_earlier_lease() {
+        let store = Store::start(StoreConfig::default(), NonZeroUsize::MIN).unwrap();
+        let key = Bytes::from_static(b"\x00\xff");
+
+        store
+            .set(key.clone(), Bytes::from(vec![0, 255, 42]))
+            .await
+            .unwrap();
+        let lease = store.get(key.clone()).await.unwrap().unwrap();
+
+        assert!(store.del(key.clone()).await.unwrap());
+        assert!(store.get(key.clone()).await.unwrap().is_none());
+        assert!(!store.del(key).await.unwrap());
+        assert_eq!(lease.as_ref(), &[0, 255, 42]);
     }
 }

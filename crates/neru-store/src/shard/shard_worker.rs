@@ -15,7 +15,11 @@ pub(crate) fn run_shard(inbox: Rx<mpsc::Array<ShardCommand>>) {
                 let result = shard.get(key.as_ref());
 
                 // If the caller is gone, we can safely drop the result as it releases the lease.
-                let _ = reply.send(result);
+                let _ = reply.try_send(result);
+            }
+            ShardCommand::Del { key, reply } => {
+                let result = shard.del(key.as_ref());
+                let _ = reply.try_send(result);
             }
         }
     }

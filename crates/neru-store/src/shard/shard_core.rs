@@ -24,6 +24,11 @@ impl ShardCore {
     pub(crate) fn get(&self, key: &[u8]) -> Option<ReadLease> {
         self.entries.get(key).map(Entry::lease)
     }
+
+    /// Deletes an existing value associated with a key.
+    pub(crate) fn del(&mut self, key: &[u8]) -> bool {
+        self.entries.remove(key).is_some()
+    }
 }
 
 #[cfg(test)]
