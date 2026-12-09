@@ -80,19 +80,18 @@ impl ShardCore {
     /// Evaluates SET options and applies the admitted write without leaving the shard.
     pub(super) fn set_with_options(
         &mut self,
-        key: Bytes,
-        value: Bytes,
+        key: impl AsRef<[u8]>,
+        value: impl AsRef<[u8]>,
         options: SetOptions,
         now: Duration,
         wall_time: impl FnOnce() -> SystemTime,
     ) -> Result<SetOutcome, StoreError> {
+        let key = key.as_ref();
         let live = if options.condition != SetCondition::Always
             || options.return_previous
             || options.expiry == SetExpiry::Keep
         {
-            self.entries
-                .get(key.as_ref())
-                .filter(|entry| entry.is_live_at(now))
+            self.entries.get(key).filter(|entry| entry.is_live_at(now))
         } else {
             None
         };
@@ -112,7 +111,7 @@ impl ShardCore {
 
         if applied {
             if expires_at.is_some_and(|deadline| deadline <= now) {
-                self.del(key.as_ref(), now);
+                self.del(key, now);
             } else {
                 self.set(key, value, expires_at, now)?;
             }
@@ -124,12 +123,12 @@ impl ShardCore {
     /// Creates or updates an entry, reclaiming expired entries before optional live eviction.
     pub(crate) fn set(
         &mut self,
-        key: Bytes,
-        value: Bytes,
+        key: impl AsRef<[u8]>,
+        value: impl AsRef<[u8]>,
         expires_at: Option<Duration>,
         now: Duration,
     ) -> Result<(), StoreError> {
-        let result = self.try_set(key, value, expires_at, now);
+        let result = self.try_set(key.as_ref(), value.as_ref(), expires_at, now);
         if matches!(result, Err(StoreError::MemoryLimitReached)) {
             self.rejected_writes = self.rejected_writes.saturating_add(1);
         }
@@ -140,8 +139,8 @@ impl ShardCore {
     /// Reserves backing and publishes the value and deadline on success.
     fn try_set(
         &mut self,
-        key: Bytes,
-        value: Bytes,
+        key: &[u8],
+        value: &[u8],
         expires_at: Option<Duration>,
         now: Duration,
     ) -> Result<(), StoreError> {
@@ -151,35 +150,33 @@ impl ShardCore {
                 .checked_add(value.len() as u64)
                 .ok_or(StoreError::MemoryLimitReached)
         };
-        let mut existing = self.entries.get_key_value(key.as_ref());
+        let mut existing = self.entries.get_key_value(key);
         if !self.budget.try_reserve(required(existing.is_none())?) {
             self.purge_due(now);
 
-            existing = self.entries.get_key_value(key.as_ref());
+            existing = self.entries.get_key_value(key);
             let bytes = required(existing.is_none())?;
             if !self.budget.try_reserve(bytes) {
-                self.evict_for_write(key.as_ref(), bytes, now)?;
-                existing = self.entries.get_key_value(key.as_ref());
+                self.evict_for_write(key, bytes, now)?;
+                existing = self.entries.get_key_value(key);
             }
         }
 
-        let key = if existing.is_some() {
-            key
-        } else {
-            ChargedBacking::copy_from_slice(key.as_ref(), self.budget.returned())
-        };
+        let new_key = existing
+            .is_none()
+            .then(|| ChargedBacking::copy_from_slice(key, self.budget.returned()));
+        let stored_key = existing
+            .map(|(key, _)| key)
+            .or(new_key.as_ref())
+            .expect("the write has a resident or freshly allocated key");
+        let value = ChargedBacking::copy_from_slice(value, self.budget.returned());
 
-        let value = ChargedBacking::copy_from_slice(value.as_ref(), self.budget.returned());
-
-        if let Some((stored_key, entry)) = existing
-            && let Some(old_deadline) = entry.deadline()
-        {
-            self.expirations.remove(old_deadline, stored_key.as_ref());
+        if let Some(old_deadline) = existing.and_then(|(_, entry)| entry.deadline()) {
+            self.expirations.remove(old_deadline, key);
         }
 
         if let Some(deadline) = expires_at {
-            let indexed_key = existing.map_or(&key, |(stored_key, _)| stored_key);
-            self.expirations.insert(deadline, indexed_key.clone());
+            self.expirations.insert(deadline, stored_key.clone());
         }
 
         let mut replacement = Entry::with_deadline(value, expires_at);
@@ -189,10 +186,14 @@ impl ShardCore {
                     clock.touch(slot);
                     slot
                 }
-                None => clock.insert(key.clone()),
+                None => clock.insert(stored_key.clone()),
             });
         }
-        self.entries.insert(key, replacement);
+        if let Some(new_key) = new_key {
+            self.entries.insert(new_key, replacement);
+        } else {
+            *self.entries.get_mut(key).expect("the key remains resident") = replacement;
+        }
         Ok(())
     }
 
@@ -899,8 +900,10 @@ mod tests {
             sender
                 .send_timeout(
                     ShardCommand::Set {
-                        key: Bytes::from_static(b"k"),
-                        value: Bytes::from_static(b"hello"),
+                        input: crate::store::SetInput::Parts {
+                            key: Bytes::from_static(b"k"),
+                            value: Bytes::from_static(b"hello"),
+                        },
                         options: SetOptions {
                             expiry: SetExpiry::Relative(Duration::from_millis(20)),
                             ..SetOptions::default()

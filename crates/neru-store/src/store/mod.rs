@@ -2,6 +2,7 @@ mod error;
 mod expire_condition;
 mod set_condition;
 mod set_expiry;
+mod set_input;
 mod set_options;
 mod set_outcome;
 mod shard_stats;
@@ -10,6 +11,7 @@ pub use error::StoreError;
 pub use expire_condition::ExpireCondition;
 pub use set_condition::SetCondition;
 pub use set_expiry::SetExpiry;
+pub(crate) use set_input::SetInput;
 pub use set_options::SetOptions;
 pub use set_outcome::SetOutcome;
 pub use shard_stats::ShardStats;
@@ -22,6 +24,7 @@ use bytes::Bytes;
 use crossfire::{MAsyncTx, Tx, mpsc, spsc};
 use std::io;
 use std::num::NonZeroUsize;
+use std::ops::Range;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -124,10 +127,44 @@ impl Store {
         value: Bytes,
         options: SetOptions,
     ) -> Result<SetOutcome, StoreError> {
-        let shard = self.router.shard_index(key.as_ref());
+        self.submit_set(SetInput::Parts { key, value }, options)
+            .await
+    }
+
+    /// Submits a write by moving one buffer containing both arguments to its shard.
+    ///
+    /// The queue budget counts the frame's length. The storage budget counts the compact key and
+    /// value backing admitted by the shard.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidArgumentRange`] if either range lies outside the frame.
+    ///
+    /// Other errors are the same as for [`Self::set_with_options`].
+    pub async fn set_from_frame(
+        &self,
+        frame: Bytes,
+        key: Range<usize>,
+        value: Range<usize>,
+        options: SetOptions,
+    ) -> Result<SetOutcome, StoreError> {
+        if frame.get(key.clone()).is_none() || frame.get(value.clone()).is_none() {
+            return Err(StoreError::InvalidArgumentRange);
+        }
+
+        self.submit_set(SetInput::Frame { frame, key, value }, options)
+            .await
+    }
+
+    /// Routes a SET using the key borrowed from its input buffers.
+    async fn submit_set(
+        &self,
+        input: SetInput,
+        options: SetOptions,
+    ) -> Result<SetOutcome, StoreError> {
+        let shard = self.router.shard_index(input.key());
         self.submit(shard, |reply| ShardCommand::Set {
-            key,
-            value,
+            input,
             options,
             reply,
         })
@@ -241,6 +278,46 @@ impl Drop for Store {
 mod tests {
     use super::*;
     use std::num::NonZeroU64;
+
+    #[tokio::test]
+    async fn set_from_frame_checks_ranges_and_accounts_for_request_and_storage_separately() {
+        let store = Store::start_configured(StoreConfig {
+            byte_limit_per_shard: NonZeroU64::new(3).unwrap(),
+            queued_request_bytes_per_shard: NonZeroU64::new(9),
+            ..StoreConfig::default()
+        })
+        .unwrap();
+        let options = SetOptions::default();
+        let frame = Bytes::from_static(b"x\0|\xffy|end");
+        let key = Bytes::from_static(b"\0");
+
+        assert!(matches!(
+            store
+                .set_from_frame(frame.clone(), 1..2, 3..10, options)
+                .await,
+            Err(StoreError::InvalidArgumentRange)
+        ));
+        assert!(matches!(
+            store
+                .set_from_frame(Bytes::from_static(b"x\0|\xffy|extra"), 1..2, 3..5, options)
+                .await,
+            Err(StoreError::RequestTooLarge)
+        ));
+        assert!(store.get(key.clone()).await.unwrap().is_none());
+
+        assert!(
+            store
+                .set_from_frame(frame, 1..2, 3..5, options)
+                .await
+                .unwrap()
+                .applied
+        );
+        let value = store.get(key).await.unwrap().unwrap();
+        assert_eq!(value.as_ref(), b"\xffy");
+        let stats = &store.stats().await.unwrap()[0];
+        assert_eq!(stats.charged_bytes, 3);
+        assert_eq!(stats.queued_request_bytes, Some(0));
+    }
 
     #[tokio::test]
     async fn concurrent_expire_nx_updates_once_and_zero_honors_its_condition() {

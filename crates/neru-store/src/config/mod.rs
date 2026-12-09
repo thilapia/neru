@@ -17,7 +17,7 @@ pub struct StoreConfig {
     /// Maximum buffered commands per shard when using the configured queue depth.
     pub queue_depth: NonZeroUsize,
 
-    /// Maximum logical key and value bytes admitted to each shard inbox, if enabled.
+    /// Maximum logical request payload bytes admitted to each shard inbox, if enabled.
     pub queued_request_bytes_per_shard: Option<NonZeroU64>,
 
     /// Maximum expired entries removed in one maintenance or admission pass.

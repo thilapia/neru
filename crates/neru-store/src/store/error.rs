@@ -17,4 +17,7 @@ pub enum StoreError {
 
     #[error("the request is larger than the shard inbox byte limit")]
     RequestTooLarge,
+
+    #[error("an argument range is outside the request frame")]
+    InvalidArgumentRange,
 }

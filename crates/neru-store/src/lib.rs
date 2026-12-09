@@ -10,7 +10,7 @@ mod storage;
 mod store;
 
 pub use config::{EvictionPolicy, StoreConfig};
-pub use storage::{Entry, ReadLease};
+pub use storage::{Entry, ReadLease, Ttl};
 pub use store::{
     ExpireCondition, SetCondition, SetExpiry, SetOptions, SetOutcome, ShardStats, Store, StoreError,
 };

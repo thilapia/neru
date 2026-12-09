@@ -1,4 +1,5 @@
 use crate::storage::Ttl;
+use crate::store::SetInput;
 use crate::{ExpireCondition, ReadLease, SetOptions, SetOutcome, ShardStats, StoreError};
 use bytes::Bytes;
 use crossfire::{Tx, spsc};
@@ -8,11 +9,8 @@ use std::time::Duration;
 pub(crate) enum ShardCommand {
     /// Evaluates SET options and writes the value if the condition allows it.
     Set {
-        /// Binary key to insert or replace.
-        key: Bytes,
-
-        /// Incoming value to copy into charged backing on admission.
-        value: Bytes,
+        /// Incoming key and value to borrow on the shard.
+        input: SetInput,
 
         /// Condition, expiration, and previous-value options for the write.
         options: SetOptions,
@@ -70,10 +68,10 @@ pub(crate) enum ShardCommand {
 }
 
 impl ShardCommand {
-    /// Returns the logical key and value bytes carried by the command.
+    /// Returns the logical bytes held by the command's input buffers.
     pub(crate) fn payload_bytes(&self) -> u64 {
         match self {
-            Self::Set { key, value, .. } => key.len() as u64 + value.len() as u64,
+            Self::Set { input, .. } => input.payload_bytes(),
             Self::Get { key, .. }
             | Self::Del { key, .. }
             | Self::Ttl { key, .. }

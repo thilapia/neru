@@ -53,13 +53,17 @@ pub(super) fn run_shard_loop(inbox: Rx<mpsc::Array<ShardRequest>>, mut shard: Sh
 
         match request.command {
             ShardCommand::Set {
-                key,
-                value,
+                input,
                 options,
                 reply,
             } => {
-                let result =
-                    shard.set_with_options(key, value, options, clock.elapsed(), SystemTime::now);
+                let result = shard.set_with_options(
+                    input.key(),
+                    input.value(),
+                    options,
+                    clock.elapsed(),
+                    SystemTime::now,
+                );
                 let _ = reply.try_send(result);
             }
             ShardCommand::Get { key, reply } => {
@@ -99,6 +103,7 @@ pub(super) fn run_shard_loop(inbox: Rx<mpsc::Array<ShardRequest>>, mut shard: Sh
 mod tests {
     use super::*;
     use crate::SetOptions;
+    use crate::store::SetInput;
     use bytes::Bytes;
     use crossfire::spsc;
     use std::time::Duration;
@@ -117,8 +122,10 @@ mod tests {
             sender
                 .send_timeout(
                     ShardCommand::Set {
-                        key: Bytes::from_static(b"k"),
-                        value,
+                        input: SetInput::Parts {
+                            key: Bytes::from_static(b"k"),
+                            value,
+                        },
                         options: SetOptions::default(),
                         reply: applied,
                     }
