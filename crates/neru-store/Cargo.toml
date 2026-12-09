@@ -8,6 +8,9 @@ repository.workspace = true
 categories.workspace = true
 
 [dependencies]
+# sync
+crossfire = { workspace = true }
+
 # serialization
 serde = { workspace = true }
 
