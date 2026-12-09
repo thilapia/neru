@@ -1,12 +1,9 @@
 use super::ShardCommand;
 use crate::StoreError;
-use crate::shard::shard_core::ShardCore;
+use crate::shard::shard_core::{EXPIRATION_BATCH_LIMIT, ShardCore};
 use crossfire::{RecvTimeoutError, Rx, mpsc};
 use std::num::NonZeroU64;
 use std::time::{Duration, Instant};
-
-/// Maximum number of due entries removed before checking the inbox again.
-const EXPIRATION_BATCH_LIMIT: usize = 64;
 
 /// Caps each timed inbox wait while a deadline is scheduled.
 const MAX_DEADLINE_WAIT: Duration = Duration::from_secs(60);
@@ -52,17 +49,15 @@ pub(super) fn run_shard_loop(inbox: Rx<mpsc::Array<ShardCommand>>, mut shard: Sh
                 ttl,
                 reply,
             } => {
+                let now = clock.elapsed();
                 let expires_at = match ttl {
                     None => Ok(None),
                     Some(ttl) if ttl.is_zero() => Err(StoreError::InvalidTtl),
-                    Some(ttl) => clock
-                        .elapsed()
-                        .checked_add(ttl)
-                        .map(Some)
-                        .ok_or(StoreError::InvalidTtl),
+                    Some(ttl) => now.checked_add(ttl).map(Some).ok_or(StoreError::InvalidTtl),
                 };
 
-                let result = expires_at.and_then(|expires_at| shard.set(key, value, expires_at));
+                let result =
+                    expires_at.and_then(|expires_at| shard.set(key, value, expires_at, now));
                 let _ = reply.try_send(result);
             }
             ShardCommand::Get { key, reply } => {
