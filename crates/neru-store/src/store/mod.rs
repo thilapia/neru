@@ -266,11 +266,17 @@ mod tests {
                     byte_limit: 4,
                     charged_bytes: 4,
                     resident_entries: 1,
+                    expired_entries: 0,
+                    evicted_entries: 0,
+                    rejected_writes: 0,
                 },
                 ShardStats {
                     byte_limit: 4,
                     charged_bytes: 2,
                     resident_entries: 1,
+                    expired_entries: 0,
+                    evicted_entries: 0,
+                    rejected_writes: 0,
                 },
             ]
         );
@@ -328,6 +334,9 @@ mod tests {
         assert!(store.get(second.clone()).await.unwrap().is_some());
         assert!(store.get(incoming.clone()).await.unwrap().is_none());
         assert_eq!(lease.as_ref(), b"xx");
+        let stats = store.stats().await.unwrap()[0];
+        assert_eq!(stats.evicted_entries, 0);
+        assert_eq!(stats.rejected_writes, 1);
 
         drop(lease);
         store
@@ -336,6 +345,9 @@ mod tests {
             .unwrap();
         assert!(store.get(first).await.unwrap().is_none());
         assert!(store.get(second).await.unwrap().is_none());
+        let stats = store.stats().await.unwrap()[0];
+        assert_eq!(stats.evicted_entries, 2);
+        assert_eq!(stats.rejected_writes, 1);
     }
 
     #[tokio::test]

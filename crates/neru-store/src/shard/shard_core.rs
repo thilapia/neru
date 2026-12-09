@@ -24,6 +24,15 @@ pub(crate) struct ShardCore {
 
     /// Second-chance state for shards configured to evict live keys.
     clock: Option<Clock>,
+
+    /// Entries removed by expiration passes since startup.
+    expired_entries: u64,
+
+    /// Live entries removed under write pressure since startup.
+    evicted_entries: u64,
+
+    /// Writes rejected by the backing-byte limit since startup.
+    rejected_writes: u64,
 }
 
 impl ShardCore {
@@ -38,6 +47,9 @@ impl ShardCore {
                 EvictionPolicy::NoEviction => None,
                 EvictionPolicy::Clock => Some(Clock::new(config.eviction_scan_limit)),
             },
+            expired_entries: 0,
+            evicted_entries: 0,
+            rejected_writes: 0,
         }
     }
 
@@ -48,6 +60,22 @@ impl ShardCore {
 
     /// Creates or updates an entry, reclaiming expired entries before optional live eviction.
     pub(crate) fn set(
+        &mut self,
+        key: Bytes,
+        value: Bytes,
+        expires_at: Option<Duration>,
+        now: Duration,
+    ) -> Result<(), StoreError> {
+        let result = self.try_set(key, value, expires_at, now);
+        if matches!(result, Err(StoreError::MemoryLimitReached)) {
+            self.rejected_writes = self.rejected_writes.saturating_add(1);
+        }
+
+        result
+    }
+
+    /// Reserves backing and publishes the value and deadline on success.
+    fn try_set(
         &mut self,
         key: Bytes,
         value: Bytes,
@@ -133,7 +161,9 @@ impl ShardCore {
             .ok_or(StoreError::MemoryLimitReached)?;
 
         for victim in victims {
-            self.del(victim.as_ref(), now);
+            if self.del(victim.as_ref(), now) {
+                self.evicted_entries = self.evicted_entries.saturating_add(1);
+            }
         }
 
         assert!(
@@ -231,6 +261,7 @@ impl ShardCore {
             removed += usize::from(entry.is_some());
         }
 
+        self.expired_entries = self.expired_entries.saturating_add(removed as u64);
         removed
     }
 
@@ -247,6 +278,9 @@ impl ShardCore {
             byte_limit,
             charged_bytes,
             resident_entries: self.entries.len(),
+            expired_entries: self.expired_entries,
+            evicted_entries: self.evicted_entries,
+            rejected_writes: self.rejected_writes,
         }
     }
 }
@@ -579,6 +613,7 @@ mod tests {
         let after_purge = shard.stats();
         assert_eq!(after_purge.resident_entries, 0);
         assert_eq!(after_purge.charged_bytes, 0);
+        assert_eq!(after_purge.expired_entries, 1);
     }
 
     #[test]

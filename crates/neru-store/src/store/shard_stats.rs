@@ -9,4 +9,13 @@ pub struct ShardStats {
 
     /// Number of entries in the map, including expired entries awaiting cleanup.
     pub resident_entries: usize,
+
+    /// Entries removed by scheduled or write-triggered expiration passes.
+    pub expired_entries: u64,
+
+    /// Live entries removed to admit writes under CLOCK.
+    pub evicted_entries: u64,
+
+    /// Writes rejected by the shard's backing-byte limit.
+    pub rejected_writes: u64,
 }
