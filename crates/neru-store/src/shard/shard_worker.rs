@@ -74,15 +74,17 @@ pub(super) fn run_shard_loop(inbox: Rx<mpsc::Array<ShardRequest>>, mut shard: Sh
                 let result = shard.ttl(key.as_ref(), clock.elapsed());
                 let _ = reply.try_send(result);
             }
-            ShardCommand::Expire { key, ttl, reply } => {
+            ShardCommand::Expire {
+                key,
+                ttl,
+                condition,
+                reply,
+            } => {
                 let now = clock.elapsed();
-                let result = if ttl.is_zero() {
-                    Ok(shard.del(key.as_ref(), now))
-                } else {
-                    now.checked_add(ttl)
-                        .ok_or(StoreError::InvalidTtl)
-                        .map(|deadline| shard.expire_at(key.as_ref(), now, deadline))
-                };
+                let result = now
+                    .checked_add(ttl)
+                    .ok_or(StoreError::InvalidTtl)
+                    .map(|deadline| shard.expire_at(key.as_ref(), now, deadline, condition));
 
                 let _ = reply.try_send(result);
             }

@@ -1,5 +1,5 @@
 use crate::storage::Ttl;
-use crate::{ReadLease, SetOptions, SetOutcome, ShardStats, StoreError};
+use crate::{ExpireCondition, ReadLease, SetOptions, SetOutcome, ShardStats, StoreError};
 use bytes::Bytes;
 use crossfire::{Tx, spsc};
 use std::time::Duration;
@@ -52,8 +52,11 @@ pub(crate) enum ShardCommand {
         /// Binary key whose deadline to change.
         key: Bytes,
 
-        /// New lifetime from command execution. Zero deletes the key immediately.
+        /// New lifetime from command execution. Zero requests immediate deletion.
         ttl: Duration,
+
+        /// Condition to evaluate against the current live entry.
+        condition: ExpireCondition,
 
         /// Reports whether a live key was changed, or returns a deadline error.
         reply: Tx<spsc::Array<Result<bool, StoreError>>>,

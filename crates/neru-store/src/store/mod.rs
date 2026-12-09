@@ -1,4 +1,5 @@
 mod error;
+mod expire_condition;
 mod set_condition;
 mod set_expiry;
 mod set_options;
@@ -6,6 +7,7 @@ mod set_outcome;
 mod shard_stats;
 
 pub use error::StoreError;
+pub use expire_condition::ExpireCondition;
 pub use set_condition::SetCondition;
 pub use set_expiry::SetExpiry;
 pub use set_options::SetOptions;
@@ -157,9 +159,27 @@ impl Store {
     ///
     /// A zero lifetime deletes the key immediately. A missing or expired key returns `false`.
     pub async fn expire(&self, key: Bytes, ttl: Duration) -> Result<bool, StoreError> {
+        self.expire_with_condition(key, ttl, ExpireCondition::Always)
+            .await
+    }
+
+    /// Evaluates a condition on a live key and changes its expiration on the same shard.
+    ///
+    /// A zero lifetime deletes the key only if the condition succeeds.
+    pub async fn expire_with_condition(
+        &self,
+        key: Bytes,
+        ttl: Duration,
+        condition: ExpireCondition,
+    ) -> Result<bool, StoreError> {
         let shard = self.router.shard_index(key.as_ref());
-        self.submit(shard, |reply| ShardCommand::Expire { key, ttl, reply })
-            .await?
+        self.submit(shard, |reply| ShardCommand::Expire {
+            key,
+            ttl,
+            condition,
+            reply,
+        })
+        .await?
     }
 
     /// Returns one snapshot per shard in routing order.
@@ -221,6 +241,56 @@ impl Drop for Store {
 mod tests {
     use super::*;
     use std::num::NonZeroU64;
+
+    #[tokio::test]
+    async fn concurrent_expire_nx_updates_once_and_zero_honors_its_condition() {
+        use crate::ExpireCondition::{Greater, Less, NoExpiry};
+
+        let store = Store::start_configured(StoreConfig::default()).unwrap();
+        let key = Bytes::from_static(b"k");
+        store
+            .set(key.clone(), Bytes::from_static(b"v"))
+            .await
+            .unwrap();
+        let ttl = Duration::from_secs(60);
+        let (first, second) = tokio::join!(
+            store.expire_with_condition(key.clone(), ttl, NoExpiry),
+            store.expire_with_condition(key.clone(), ttl, NoExpiry),
+        );
+        assert_ne!(first.unwrap(), second.unwrap());
+
+        assert!(
+            !store
+                .expire_with_condition(
+                    key.clone(),
+                    Duration::ZERO,
+                    Greater {
+                        require_expiry: false
+                    }
+                )
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .expire_with_condition(
+                    key.clone(),
+                    Duration::ZERO,
+                    Less {
+                        require_expiry: true
+                    }
+                )
+                .await
+                .unwrap()
+        );
+        assert!(store.get(key.clone()).await.unwrap().is_none());
+        assert!(
+            !store
+                .expire_with_condition(key, ttl, NoExpiry)
+                .await
+                .unwrap()
+        );
+    }
 
     #[tokio::test]
     async fn concurrent_conditional_sets_have_one_winner() {

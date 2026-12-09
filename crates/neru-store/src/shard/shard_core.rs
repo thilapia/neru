@@ -3,8 +3,8 @@ use super::clock::Clock;
 use crate::shard::ExpirationIndex;
 use crate::storage::{ChargedBacking, Ttl};
 use crate::{
-    Entry, EvictionPolicy, ReadLease, SetCondition, SetExpiry, SetOptions, SetOutcome, ShardStats,
-    StoreConfig, StoreError,
+    Entry, EvictionPolicy, ExpireCondition, ReadLease, SetCondition, SetExpiry, SetOptions,
+    SetOutcome, ShardStats, StoreConfig, StoreError,
 };
 use ahash::RandomState;
 use bytes::Bytes;
@@ -287,14 +287,24 @@ impl ShardCore {
             .map_or(Ttl::Missing, |entry| entry.ttl_at(now))
     }
 
-    /// Set the expiration of an entry, if not already removed or expired.
-    pub(crate) fn expire_at(&mut self, key: &[u8], now: Duration, deadline: Duration) -> bool {
+    /// Updates or removes a live key if its existing deadline meets the condition.
+    pub(super) fn expire_at(
+        &mut self,
+        key: &[u8],
+        now: Duration,
+        deadline: Duration,
+        condition: ExpireCondition,
+    ) -> bool {
         let Some((stored_key, entry)) = self.entries.get_key_value(key) else {
             return false;
         };
 
-        if !entry.is_live_at(now) {
+        if !entry.is_live_at(now) || !condition.allows(entry.deadline(), deadline) {
             return false;
+        }
+
+        if deadline <= now {
+            return self.del(key, now);
         }
 
         if let Some(old_deadline) = entry.deadline() {
@@ -354,6 +364,96 @@ mod tests {
     use super::*;
     use std::num::NonZeroU64;
     use std::time::UNIX_EPOCH;
+
+    #[test]
+    fn conditional_expire_compares_live_deadlines_before_mutating() {
+        use crate::ExpireCondition::{Greater, HasExpiry, Less, NoExpiry};
+
+        let now = Duration::from_secs(5);
+        let old = Duration::from_secs(10);
+        let earlier = Duration::from_secs(7);
+        let later = Duration::from_secs(12);
+        for (stored, deadline, condition, applied) in [
+            (None, later, NoExpiry, true),
+            (Some(old), later, NoExpiry, false),
+            (None, later, HasExpiry, false),
+            (Some(old), later, HasExpiry, true),
+            (
+                None,
+                later,
+                Greater {
+                    require_expiry: false,
+                },
+                false,
+            ),
+            (
+                None,
+                later,
+                Less {
+                    require_expiry: false,
+                },
+                true,
+            ),
+            (
+                None,
+                later,
+                Less {
+                    require_expiry: true,
+                },
+                false,
+            ),
+            (
+                Some(old),
+                later,
+                Greater {
+                    require_expiry: true,
+                },
+                true,
+            ),
+            (
+                Some(old),
+                old,
+                Greater {
+                    require_expiry: false,
+                },
+                false,
+            ),
+            (
+                Some(old),
+                old,
+                Less {
+                    require_expiry: false,
+                },
+                false,
+            ),
+            (
+                Some(old),
+                earlier,
+                Less {
+                    require_expiry: true,
+                },
+                true,
+            ),
+        ] {
+            let mut shard = shard_with_limit(NonZeroU64::MAX);
+            let key = Bytes::from_static(b"k");
+            shard
+                .set(
+                    key.clone(),
+                    Bytes::from_static(b"v"),
+                    stored,
+                    Duration::ZERO,
+                )
+                .unwrap();
+
+            assert_eq!(shard.expire_at(&key, now, deadline, condition), applied);
+            let expected = if applied { Some(deadline) } else { stored };
+            assert_eq!(
+                shard.ttl(&key, now),
+                expected.map_or(Ttl::Persistent, |deadline| Ttl::Remaining(deadline - now))
+            );
+        }
+    }
 
     #[test]
     fn conditional_set_keeps_deadline_and_returns_the_previous_value() {
@@ -611,13 +711,23 @@ mod tests {
             )
             .unwrap();
 
-        assert!(shard.expire_at(&key, Duration::from_secs(5), replacement));
+        assert!(shard.expire_at(
+            &key,
+            Duration::from_secs(5),
+            replacement,
+            ExpireCondition::Always
+        ));
         assert_eq!(
             shard.ttl(&key, original),
             Ttl::Remaining(Duration::from_secs(10)),
         );
 
-        assert!(!shard.expire_at(&key, replacement, Duration::from_secs(30)));
+        assert!(!shard.expire_at(
+            &key,
+            replacement,
+            Duration::from_secs(30),
+            ExpireCondition::Always
+        ));
         assert!(shard.get(&key, replacement).is_none());
     }
 
