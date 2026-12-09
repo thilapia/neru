@@ -132,7 +132,7 @@ impl Parser {
     /// Parses ASCII decimal digits with an optional leading `+` or `-` as an `i64`.
     ///
     /// Returns an error for missing digits, non-digit bytes, or overflow.
-    fn parse_integer(input: &[u8]) -> Result<i64, ParseError> {
+    pub(crate) fn parse_integer(input: &[u8]) -> Result<i64, ParseError> {
         let (negative, digits) = match input {
             [b'-', digits @ ..] => (true, digits),
             [b'+', digits @ ..] => (false, digits),

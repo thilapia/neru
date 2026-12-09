@@ -9,11 +9,13 @@ pub use connection::ConnectionCommand;
 pub use error::CommandError;
 pub use generic::{GenericCommand, Keys};
 #[cfg(feature = "tokio-codec")]
-pub use ranges::CommandRanges;
+pub use ranges::{
+    CommandRanges, CommandValidationError, ExpireCondition, SetCondition, SetExpiry, TimeUnit,
+};
 pub use string::StringCommand;
 
 use crate::Frame;
-use crate::codec::Decoder;
+use crate::codec::{ArrayChildren, Decoder};
 
 /// A command whose arguments borrow from the request bytes.
 #[derive(Debug, PartialEq, Eq)]
@@ -31,15 +33,12 @@ pub enum Command<'a> {
 impl<'a> Command<'a> {
     /// Decodes a supported command from a validated RESP2 frame.
     pub fn decode(decoder: &Decoder, frame: Frame<'a>) -> Result<Self, CommandError> {
-        let Frame::Array(Some(array)) = frame else {
-            return Err(CommandError::ExpectedArray);
-        };
+        let (name, args) = command_args(decoder, frame)?;
+        Self::decode_arguments(name, args)
+    }
 
-        let mut args = decoder.children(array);
-        let Some(Frame::BulkString(Some(name))) = args.next() else {
-            return Err(CommandError::ExpectedCommandName);
-        };
-
+    /// Decodes the borrowed command after its name has been read.
+    fn decode_arguments(name: &[u8], args: ArrayChildren<'_, 'a>) -> Result<Self, CommandError> {
         match name {
             name if name.eq_ignore_ascii_case(b"PING") => {
                 ConnectionCommand::ping(args).map(Self::Connection)
@@ -61,6 +60,21 @@ impl<'a> Command<'a> {
             _ => Err(CommandError::UnknownCommand),
         }
     }
+}
+
+/// Reads the command name and returns the cursor over its remaining arguments.
+fn command_args<'decoder, 'input>(
+    decoder: &'decoder Decoder,
+    frame: Frame<'input>,
+) -> Result<(&'input [u8], ArrayChildren<'decoder, 'input>), CommandError> {
+    let Frame::Array(Some(array)) = frame else {
+        return Err(CommandError::ExpectedArray);
+    };
+    let mut args = decoder.children(array);
+    let Some(Frame::BulkString(Some(name))) = args.next() else {
+        return Err(CommandError::ExpectedCommandName);
+    };
+    Ok((name, args))
 }
 
 #[cfg(test)]
