@@ -1,3 +1,4 @@
+use crate::storage::Ttl;
 use crate::{ReadLease, StoreError};
 use bytes::Bytes;
 use crossfire::{Tx, spsc};
@@ -18,5 +19,9 @@ pub(crate) enum ShardCommand {
     Del {
         key: Bytes,
         reply: Tx<spsc::Array<bool>>,
+    },
+    Ttl {
+        key: Bytes,
+        reply: Tx<spsc::Array<Ttl>>,
     },
 }

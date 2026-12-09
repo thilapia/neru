@@ -4,6 +4,7 @@ pub use error::StoreError;
 
 use crate::dispatch::ShardRouter;
 use crate::shard::{ShardCommand, run_shard};
+use crate::storage::Ttl;
 use crate::{ReadLease, StoreConfig};
 use bytes::Bytes;
 use crossfire::{MAsyncTx, Tx, mpsc, spsc};
@@ -68,6 +69,13 @@ impl Store {
     pub async fn del(&self, key: Bytes) -> Result<bool, StoreError> {
         let shard = self.router.shard_index(key.as_ref());
         self.submit(shard, |reply| ShardCommand::Del { key, reply })
+            .await
+    }
+
+    /// Returns the TTL status for a entry in the store.
+    pub async fn ttl(&self, key: Bytes) -> Result<Ttl, StoreError> {
+        let shard = self.router.shard_index(key.as_ref());
+        self.submit(shard, |reply| ShardCommand::Ttl { key, reply })
             .await
     }
 
@@ -164,6 +172,30 @@ mod tests {
         assert!(store.get(key.clone()).await.unwrap().is_none());
         assert!(!store.del(key).await.unwrap());
         assert_eq!(lease.as_ref(), &[0, 255, 42]);
+    }
+
+    #[tokio::test]
+    async fn ttl_reports_missing_remaining_and_persistent() {
+        let store = Store::start(StoreConfig::default(), NonZeroUsize::MIN).unwrap();
+        let key = Bytes::from_static(b"session");
+        let lifetime = Duration::from_secs(3600);
+
+        assert_eq!(store.ttl(key.clone()).await.unwrap(), Ttl::Missing);
+
+        store
+            .set_with_ttl(key.clone(), Bytes::from_static(b"temporary"), lifetime)
+            .await
+            .unwrap();
+        let remaining = store.ttl(key.clone()).await.unwrap();
+        assert!(
+            matches!(remaining, Ttl::Remaining(time) if time > Duration::ZERO && time <= lifetime)
+        );
+
+        store
+            .set(key.clone(), Bytes::from_static(b"permanent"))
+            .await
+            .unwrap();
+        assert_eq!(store.ttl(key).await.unwrap(), Ttl::Persistent);
     }
 
     #[tokio::test]

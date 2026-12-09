@@ -27,17 +27,18 @@ pub(crate) fn run_shard(inbox: Rx<mpsc::Array<ShardCommand>>) {
                 };
 
                 let result = expires_at.map(|expires_at| shard.set(key, value, expires_at));
-
                 let _ = reply.try_send(result);
             }
             ShardCommand::Get { key, reply } => {
                 let result = shard.get(key.as_ref(), clock.elapsed());
-
-                // If the caller is gone, we can safely drop the result as it releases the lease.
                 let _ = reply.try_send(result);
             }
             ShardCommand::Del { key, reply } => {
                 let result = shard.del(key.as_ref(), clock.elapsed());
+                let _ = reply.try_send(result);
+            }
+            ShardCommand::Ttl { key, reply } => {
+                let result = shard.ttl(key.as_ref(), clock.elapsed());
                 let _ = reply.try_send(result);
             }
         }

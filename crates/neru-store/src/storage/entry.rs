@@ -1,4 +1,5 @@
 use super::ReadLease;
+use crate::storage::Ttl;
 use bytes::Bytes;
 use std::time::Duration;
 
@@ -28,7 +29,16 @@ impl Entry {
 
     /// Validate if an entry is alive at a certain moment in time.
     pub(crate) fn is_live_at(&self, now: Duration) -> bool {
-        self.expires_at.is_none_or(|deadline| now < deadline)
+        self.ttl_at(now) != Ttl::Missing
+    }
+
+    /// Get the TTL status at a given time for this entry.
+    pub(crate) fn ttl_at(&self, now: Duration) -> Ttl {
+        match self.expires_at {
+            None => Ttl::Persistent,
+            Some(deadline) if now < deadline => Ttl::Remaining(deadline - now),
+            Some(_) => Ttl::Missing,
+        }
     }
 }
 
