@@ -49,24 +49,39 @@ stops new connections and gives active replies time to finish.
 
 ## Server settings
 
-Set these environment variables before starting the server.
+The server loads `neru.toml` from its working directory when present. Set `NERU_CONFIG` to load a file from another
+path. An unreadable or invalid configuration file fails startup. Omitted settings use the defaults below, and
+environment variables override individual settings in the file. Either source can be used on its own.
 
-| Environment variable | Default | Purpose |
-| --- | --- | --- |
-| `NERU_LISTEN_ADDR` | `0.0.0.0:6379` | TCP bind address. |
-| `NERU_SHARD_COUNT` | `16` | Dedicated shard threads. |
-| `NERU_BYTE_LIMIT_PER_SHARD` | `4194304` | Charged key and value bytes per shard, including leased values. |
-| `NERU_INITIAL_ENTRIES_PER_SHARD` | `0` | Index entries to reserve per shard on startup. |
-| `NERU_SHARD_QUEUE_DEPTH` | `64` | Commands buffered in each shard inbox. |
-| `NERU_QUEUED_REQUEST_BYTES_PER_SHARD` | Unset | Optional logical request byte limit per shard inbox. |
-| `NERU_EVICTION_POLICY` | `noeviction` | Use `clock` to let the shard evict live keys under memory pressure. |
-| `NERU_EVICTION_SCAN_LIMIT` | `128` | Maximum CLOCK slots visited during a write admission. |
-| `NERU_EXPIRATION_BATCH_LIMIT` | `64` | Maximum expired keys removed per maintenance pass. |
-| `NERU_MAINTENANCE_INTERVAL_MS` | `60000` | Maximum timed wait on the inbox while a deadline is scheduled. |
-| `NERU_MAX_FRAME_BYTES` | `536870912` | Maximum wire length of one RESP2 request. |
-| `NERU_REPLIES_PER_BATCH` | `64` | Number of replies that triggers a flush. |
-| `NERU_PENDING_REPLY_BYTES` | `262144` | Pending reply bytes that trigger a flush. A single reply can exceed this threshold. |
-| `NERU_SHUTDOWN_GRACE_MS` | `5000` | Time allowed for active connections to finish. |
+```toml
+listen_addr = "127.0.0.1:6379"
+shutdown_grace_ms = 5_000
+
+[store]
+shard_count = 8
+byte_limit_per_shard = 8_388_608
+eviction_policy = "clock"
+
+[connection]
+max_frame_bytes = 8_388_608
+```
+
+| TOML key | Environment variable | Default | Purpose |
+| --- | --- | --- | --- |
+| `listen_addr` | `NERU_LISTEN_ADDR` | `0.0.0.0:6379` | TCP bind address. |
+| `store.shard_count` | `NERU_SHARD_COUNT` | `16` | Dedicated shard threads. |
+| `store.byte_limit_per_shard` | `NERU_BYTE_LIMIT_PER_SHARD` | `4194304` | Charged key and value bytes per shard, including leased values. |
+| `store.initial_entries_per_shard` | `NERU_INITIAL_ENTRIES_PER_SHARD` | `0` | Index entries to reserve per shard on startup. |
+| `store.queue_depth` | `NERU_SHARD_QUEUE_DEPTH` | `64` | Commands buffered in each shard inbox. |
+| `store.queued_request_bytes_per_shard` | `NERU_QUEUED_REQUEST_BYTES_PER_SHARD` | Unset | Optional logical request byte limit per shard inbox. |
+| `store.eviction_policy` | `NERU_EVICTION_POLICY` | `noeviction` | Use `clock` to let the shard evict live keys under memory pressure. |
+| `store.eviction_scan_limit` | `NERU_EVICTION_SCAN_LIMIT` | `128` | Maximum CLOCK slots visited during a write admission. |
+| `store.expiration_batch_limit` | `NERU_EXPIRATION_BATCH_LIMIT` | `64` | Maximum expired keys removed per maintenance pass. |
+| `store.maintenance_interval_ms` | `NERU_MAINTENANCE_INTERVAL_MS` | `60000` | Maximum timed wait on the inbox while a deadline is scheduled. |
+| `connection.max_frame_bytes` | `NERU_MAX_FRAME_BYTES` | `536870912` | Maximum wire length of one RESP2 request. |
+| `connection.replies_per_batch` | `NERU_REPLIES_PER_BATCH` | `64` | Number of replies that triggers a flush. |
+| `connection.pending_reply_bytes` | `NERU_PENDING_REPLY_BYTES` | `262144` | Pending reply bytes that trigger a flush. A single reply can exceed this threshold. |
+| `shutdown_grace_ms` | `NERU_SHUTDOWN_GRACE_MS` | `5000` | Time allowed for active connections to finish. |
 
 ## What works today
 

@@ -35,7 +35,7 @@ async fn main() -> ExitCode {
 async fn run() -> color_eyre::Result<()> {
     color_eyre::install().wrap_err("could not install the panic reporter")?;
 
-    let config = ServerConfig::from_env()?;
+    let config = ServerConfig::load()?;
     let shutdown = CancellationToken::new();
 
     let mut server_task = tokio::spawn(RedisServer::start(config, shutdown.clone()));

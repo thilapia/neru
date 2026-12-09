@@ -17,6 +17,10 @@ futures-util = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 
+# configuration
+serde = { workspace = true }
+toml = { version = "0.8.23", default-features = false, features = ["parse"] }
+
 # types
 bytes = { workspace = true }
 

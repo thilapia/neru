@@ -1,7 +1,9 @@
+use serde::Deserialize;
 use std::num::NonZeroUsize;
 
 /// Bounds for reading requests and buffering replies on a connection.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub(crate) struct ConnectionConfig {
     /// Maximum wire size of one RESP2 request frame.
     pub(crate) max_frame_bytes: NonZeroUsize,
