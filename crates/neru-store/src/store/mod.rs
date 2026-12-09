@@ -37,7 +37,17 @@ impl Store {
     /// # Errors
     ///
     /// Returns an I/O error if a worker thread cannot be started.
-    pub fn start(config: StoreConfig, queue_depth: NonZeroUsize) -> io::Result<Arc<Self>> {
+    pub fn start(mut config: StoreConfig, queue_depth: NonZeroUsize) -> io::Result<Arc<Self>> {
+        config.queue_depth = queue_depth;
+        Self::start_configured(config)
+    }
+
+    /// Starts the shard workers using the queue depth in the configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if a worker thread cannot be started.
+    pub fn start_configured(config: StoreConfig) -> io::Result<Arc<Self>> {
         let shard_count = config.shard_count;
         let mut store = Self {
             router: ShardRouter::new(shard_count),
@@ -46,12 +56,11 @@ impl Store {
         };
 
         for index in 0..shard_count.get() {
-            let (sender, receiver) = mpsc::bounded_async_blocking(queue_depth.get());
-            let byte_limit = config.byte_limit_per_shard;
+            let (sender, receiver) = mpsc::bounded_async_blocking(config.queue_depth.get());
 
             let worker = thread::Builder::new()
                 .name(format!("neru-shard-{index}"))
-                .spawn(move || run_shard(receiver, byte_limit))?;
+                .spawn(move || run_shard(receiver, config))?;
 
             store.inboxes.push(sender);
             store.workers.push(worker);
@@ -176,6 +185,24 @@ mod tests {
     use super::*;
     use std::num::NonZeroU64;
 
+    #[test]
+    fn configured_queue_depth_applies_to_every_shard() {
+        let config = StoreConfig {
+            shard_count: NonZeroUsize::new(2).unwrap(),
+            queue_depth: NonZeroUsize::new(3).unwrap(),
+            ..StoreConfig::default()
+        };
+
+        let store = Store::start_configured(config).unwrap();
+        assert_eq!(store.inboxes.len(), 2);
+        assert!(
+            store
+                .inboxes
+                .iter()
+                .all(|inbox| inbox.capacity() == Some(3))
+        );
+    }
+
     #[tokio::test]
     async fn one_store_can_read_and_write_keys_on_different_shards() {
         let store = Store::start(
@@ -213,6 +240,7 @@ mod tests {
             StoreConfig {
                 shard_count: NonZeroUsize::new(2).unwrap(),
                 byte_limit_per_shard: NonZeroU64::new(4).unwrap(),
+                ..StoreConfig::default()
             },
             NonZeroUsize::MIN,
         )

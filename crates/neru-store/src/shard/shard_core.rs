@@ -1,15 +1,11 @@
 use super::budget::ShardBudget;
 use crate::shard::ExpirationIndex;
 use crate::storage::{ChargedBacking, Ttl};
-use crate::{Entry, ReadLease, ShardStats, StoreError};
+use crate::{Entry, ReadLease, ShardStats, StoreConfig, StoreError};
 use ahash::RandomState;
 use bytes::Bytes;
 use std::collections::HashMap;
-use std::num::NonZeroU64;
 use std::time::Duration;
-
-/// Limits the number of entries removed in a single expiration pass.
-pub(super) const EXPIRATION_BATCH_LIMIT: usize = 64;
 
 /// All the entries owned by a single shard.
 pub(crate) struct ShardCore {
@@ -21,16 +17,25 @@ pub(crate) struct ShardCore {
 
     /// Capacity accounting for resident and leased backing storage.
     budget: ShardBudget,
+
+    /// Maximum entries removed by a single expiration pass.
+    expiration_batch_limit: usize,
 }
 
 impl ShardCore {
-    /// Creates an empty shard with the given backing-byte limit.
-    pub(crate) fn new(byte_limit: NonZeroU64) -> Self {
+    /// Creates an empty shard with the configured backing and maintenance limits.
+    pub(crate) fn with_config(config: StoreConfig) -> Self {
         Self {
             entries: HashMap::with_hasher(RandomState::new()),
             expirations: ExpirationIndex::default(),
-            budget: ShardBudget::new(byte_limit),
+            budget: ShardBudget::new(config.byte_limit_per_shard),
+            expiration_batch_limit: config.expiration_batch_limit.get(),
         }
+    }
+
+    /// Removes one configured batch of expired entries.
+    pub(super) fn purge_due(&mut self, now: Duration) {
+        self.purge_expired(now, self.expiration_batch_limit);
     }
 
     /// Creates or updates an entry, with one bounded purge on admission failure.
@@ -49,7 +54,7 @@ impl ShardCore {
         };
         let mut existing = self.entries.get_key_value(key.as_ref());
         if !self.budget.try_reserve(required(existing.is_none())?) {
-            self.purge_expired(now, EXPIRATION_BATCH_LIMIT);
+            self.purge_due(now);
 
             existing = self.entries.get_key_value(key.as_ref());
             if !self.budget.try_reserve(required(existing.is_none())?) {
@@ -168,10 +173,52 @@ impl ShardCore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::num::NonZeroU64;
+
+    fn shard_with_limit(byte_limit_per_shard: NonZeroU64) -> ShardCore {
+        ShardCore::with_config(StoreConfig {
+            byte_limit_per_shard,
+            ..StoreConfig::default()
+        })
+    }
+
+    #[test]
+    fn admission_reclaims_only_one_configured_expiration_batch() {
+        use std::num::NonZeroUsize;
+
+        let mut shard = ShardCore::with_config(StoreConfig {
+            byte_limit_per_shard: NonZeroU64::new(4).unwrap(),
+            expiration_batch_limit: NonZeroUsize::MIN,
+            ..StoreConfig::default()
+        });
+        let deadline = Duration::from_secs(1);
+        for key in [b"a", b"b"] {
+            shard
+                .set(
+                    Bytes::from_static(key),
+                    Bytes::from_static(b"x"),
+                    Some(deadline),
+                    Duration::ZERO,
+                )
+                .unwrap();
+        }
+
+        assert!(matches!(
+            shard.set(
+                Bytes::from_static(b"c"),
+                Bytes::from_static(b"xx"),
+                None,
+                deadline
+            ),
+            Err(StoreError::MemoryLimitReached)
+        ));
+        assert_eq!(shard.stats().resident_entries, 1);
+        assert_eq!(shard.stats().charged_bytes, 2);
+    }
 
     #[test]
     fn replacing_a_binary_key_preserves_an_earlier_lease() {
-        let mut shard = ShardCore::new(NonZeroU64::MAX);
+        let mut shard = shard_with_limit(NonZeroU64::MAX);
         let key = b"\x00\xff";
 
         assert!(shard.get(key, Duration::ZERO).is_none());
@@ -201,7 +248,7 @@ mod tests {
 
     #[test]
     fn a_key_is_absent_at_its_deadline_but_an_earlier_lease_survives() {
-        let mut shard = ShardCore::new(NonZeroU64::MAX);
+        let mut shard = shard_with_limit(NonZeroU64::MAX);
         let key = Bytes::from_static(b"session");
         let deadline = Duration::from_secs(10);
 
@@ -229,7 +276,7 @@ mod tests {
 
     #[test]
     fn expire_replaces_a_live_deadline_without_reviving_an_expired_key() {
-        let mut shard = ShardCore::new(NonZeroU64::MAX);
+        let mut shard = shard_with_limit(NonZeroU64::MAX);
         let key = Bytes::from_static(b"session");
         let original = Duration::from_secs(10);
         let replacement = Duration::from_secs(20);
@@ -255,7 +302,7 @@ mod tests {
 
     #[test]
     fn purge_is_bounded_and_preserves_an_overwrite_without_ttl() {
-        let mut shard = ShardCore::new(NonZeroU64::MAX);
+        let mut shard = shard_with_limit(NonZeroU64::MAX);
         let deadline = Duration::from_secs(5);
         let key = Bytes::from_static(b"overwritten");
 
@@ -298,7 +345,7 @@ mod tests {
 
     #[test]
     fn rejected_overwrite_keeps_the_value_and_expiration() {
-        let mut shard = ShardCore::new(NonZeroU64::new(6).unwrap());
+        let mut shard = shard_with_limit(NonZeroU64::new(6).unwrap());
         let key = Bytes::from_static(b"k");
         let deadline = Duration::from_secs(5);
         shard
@@ -326,7 +373,7 @@ mod tests {
 
     #[test]
     fn write_under_pressure_reclaims_an_expired_key_and_charges_the_reinsert() {
-        let mut shard = ShardCore::new(NonZeroU64::new(6).unwrap());
+        let mut shard = shard_with_limit(NonZeroU64::new(6).unwrap());
         let key = Bytes::from_static(b"k");
         let deadline = Duration::from_secs(5);
         shard
@@ -349,7 +396,7 @@ mod tests {
 
     #[test]
     fn write_under_pressure_cannot_reuse_expired_bytes_held_by_a_lease() {
-        let mut shard = ShardCore::new(NonZeroU64::new(6).unwrap());
+        let mut shard = shard_with_limit(NonZeroU64::new(6).unwrap());
         let key = Bytes::from_static(b"k");
         let deadline = Duration::from_secs(5);
         shard
@@ -380,7 +427,7 @@ mod tests {
 
     #[test]
     fn stats_count_expired_entries_until_they_are_purged() {
-        let mut shard = ShardCore::new(NonZeroU64::new(6).unwrap());
+        let mut shard = shard_with_limit(NonZeroU64::new(6).unwrap());
         let key = Bytes::from_static(b"k");
         let deadline = Duration::from_secs(5);
         shard
@@ -409,7 +456,7 @@ mod tests {
         use crossfire::{mpsc, spsc};
         use std::{sync::atomic::Ordering, thread, time::Instant};
 
-        let shard = ShardCore::new(NonZeroU64::new(6).unwrap());
+        let shard = shard_with_limit(NonZeroU64::new(6).unwrap());
         let returned = shard.budget.returned();
         let (sender, inbox) = mpsc::bounded_blocking(1);
         let worker = thread::spawn(move || run_shard_loop(inbox, shard));

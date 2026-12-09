@@ -1,16 +1,15 @@
 use super::ShardCommand;
-use crate::StoreError;
-use crate::shard::shard_core::{EXPIRATION_BATCH_LIMIT, ShardCore};
+use crate::shard::shard_core::ShardCore;
+use crate::{StoreConfig, StoreError};
 use crossfire::{RecvTimeoutError, Rx, mpsc};
-use std::num::NonZeroU64;
 use std::time::{Duration, Instant};
 
 /// Caps each timed inbox wait while a deadline is scheduled.
 const MAX_DEADLINE_WAIT: Duration = Duration::from_secs(60);
 
 /// Creates a shard and runs it on the calling worker thread until the inbox closes.
-pub(crate) fn run_shard(inbox: Rx<mpsc::Array<ShardCommand>>, byte_limit: NonZeroU64) {
-    run_shard_loop(inbox, ShardCore::new(byte_limit));
+pub(crate) fn run_shard(inbox: Rx<mpsc::Array<ShardCommand>>, config: StoreConfig) {
+    run_shard_loop(inbox, ShardCore::with_config(config));
 }
 
 /// Handles queued commands and bounded expiration passes on the owning thread.
@@ -23,7 +22,7 @@ pub(super) fn run_shard_loop(inbox: Rx<mpsc::Array<ShardCommand>>, mut shard: Sh
             .next_deadline()
             .is_some_and(|deadline| deadline <= now)
         {
-            shard.purge_expired(now, EXPIRATION_BATCH_LIMIT);
+            shard.purge_due(now);
         }
 
         let received = match shard.next_deadline() {
@@ -103,7 +102,7 @@ mod tests {
         let timeout = Duration::from_secs(2);
         let (sender, inbox) = mpsc::bounded_async_blocking(8);
         let sender = sender.into_blocking();
-        let worker = thread::spawn(move || run_shard(inbox, NonZeroU64::MAX));
+        let worker = thread::spawn(move || run_shard(inbox, StoreConfig::default()));
 
         let value = Bytes::from(vec![0, 255, 42]);
 
