@@ -24,4 +24,9 @@ pub(crate) enum ShardCommand {
         key: Bytes,
         reply: Tx<spsc::Array<Ttl>>,
     },
+    Expire {
+        key: Bytes,
+        ttl: Duration,
+        reply: Tx<spsc::Array<Result<bool, StoreError>>>,
+    },
 }

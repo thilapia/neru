@@ -44,6 +44,20 @@ impl ShardCore {
             .get(key)
             .map_or(Ttl::Missing, |entry| entry.ttl_at(now))
     }
+
+    /// Set the expiration of an entry, if not already removed or expired.
+    pub(crate) fn expire_at(&mut self, key: &[u8], now: Duration, deadline: Duration) -> bool {
+        let Some(entry) = self.entries.get_mut(key) else {
+            return false;
+        };
+
+        if !entry.is_live_at(now) {
+            return false;
+        }
+
+        entry.set_deadline(deadline);
+        true
+    }
 }
 
 #[cfg(test)]
@@ -85,5 +99,24 @@ mod tests {
         assert!(shard.get(&key, deadline).is_none());
         assert!(!shard.del(&key, deadline));
         assert_eq!(lease.as_ref(), b"token");
+    }
+
+    #[test]
+    fn expire_replaces_a_live_deadline_without_reviving_an_expired_key() {
+        let mut shard = ShardCore::new();
+        let key = Bytes::from_static(b"session");
+        let original = Duration::from_secs(10);
+        let replacement = Duration::from_secs(20);
+
+        shard.set(key.clone(), Bytes::from_static(b"value"), Some(original));
+
+        assert!(shard.expire_at(&key, Duration::from_secs(5), replacement));
+        assert_eq!(
+            shard.ttl(&key, original),
+            Ttl::Remaining(Duration::from_secs(10)),
+        );
+
+        assert!(!shard.expire_at(&key, replacement, Duration::from_secs(30)));
+        assert!(shard.get(&key, replacement).is_none());
     }
 }

@@ -40,6 +40,11 @@ impl Entry {
             Some(_) => Ttl::Missing,
         }
     }
+
+    /// Set a new TTL associated with the entry.
+    pub(crate) fn set_deadline(&mut self, deadline: Duration) {
+        self.expires_at = Some(deadline);
+    }
 }
 
 #[cfg(test)]

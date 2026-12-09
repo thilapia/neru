@@ -79,6 +79,13 @@ impl Store {
             .await
     }
 
+    /// Set the expiration deadline for an entry.
+    pub async fn expire(&self, key: Bytes, ttl: Duration) -> Result<bool, StoreError> {
+        let shard = self.router.shard_index(key.as_ref());
+        self.submit(shard, |reply| ShardCommand::Expire { key, ttl, reply })
+            .await?
+    }
+
     async fn submit<T: Send + 'static>(
         &self,
         shard: usize,
