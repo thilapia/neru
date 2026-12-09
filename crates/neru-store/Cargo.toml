@@ -1,6 +1,6 @@
 [package]
 name = "neru-store"
-version = "0.1.0-alpha.0"
+version = "0.1.0-alpha.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -8,6 +8,10 @@ repository.workspace = true
 categories.workspace = true
 
 [dependencies]
+ahash = "0.8"
+# types
+bytes = { workspace = true }
+
 # util
 chrono = { workspace = true }
 
