@@ -11,4 +11,4 @@ mod store;
 
 pub use config::{EvictionPolicy, StoreConfig};
 pub use storage::{Entry, ReadLease};
-pub use store::{ShardStats, Store, StoreError};
+pub use store::{SetCondition, SetExpiry, SetOptions, SetOutcome, ShardStats, Store, StoreError};

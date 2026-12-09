@@ -1,7 +1,15 @@
 mod error;
+mod set_condition;
+mod set_expiry;
+mod set_options;
+mod set_outcome;
 mod shard_stats;
 
 pub use error::StoreError;
+pub use set_condition::SetCondition;
+pub use set_expiry::SetExpiry;
+pub use set_options::SetOptions;
+pub use set_outcome::SetOutcome;
 pub use shard_stats::ShardStats;
 
 use crate::dispatch::{RequestBudget, ShardRequest, ShardRouter};
@@ -80,7 +88,9 @@ impl Store {
     /// Returns when the shard acknowledges the write. A byte-limit rejection preserves the previous
     /// value and its deadline.
     pub async fn set(&self, key: Bytes, value: Bytes) -> Result<(), StoreError> {
-        self.submit_set(key, value, None).await
+        self.set_with_options(key, value, SetOptions::default())
+            .await
+            .map(|_| ())
     }
 
     /// Stores a value with a lifetime measured from when the shard applies the write.
@@ -92,7 +102,34 @@ impl Store {
         value: Bytes,
         ttl: Duration,
     ) -> Result<(), StoreError> {
-        self.submit_set(key, value, Some(ttl)).await
+        self.set_with_options(
+            key,
+            value,
+            SetOptions {
+                expiry: SetExpiry::Relative(ttl),
+                ..SetOptions::default()
+            },
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Evaluates a SET condition, captures the previous value if requested, and applies the
+    /// write and its expiration together on the same shard.
+    pub async fn set_with_options(
+        &self,
+        key: Bytes,
+        value: Bytes,
+        options: SetOptions,
+    ) -> Result<SetOutcome, StoreError> {
+        let shard = self.router.shard_index(key.as_ref());
+        self.submit(shard, |reply| ShardCommand::Set {
+            key,
+            value,
+            options,
+            reply,
+        })
+        .await?
     }
 
     /// Returns a lease for a live value, or `None` if the key is missing or expired.
@@ -168,24 +205,6 @@ impl Store {
 
         completion.recv().await.map_err(|_| StoreError::ReplyLost)
     }
-
-    /// Routes a write and returns the worker's admission result.
-    async fn submit_set(
-        &self,
-        key: Bytes,
-        value: Bytes,
-        ttl: Option<Duration>,
-    ) -> Result<(), StoreError> {
-        let shard = self.router.shard_index(key.as_ref());
-
-        self.submit(shard, |reply| ShardCommand::Set {
-            key,
-            value,
-            ttl,
-            reply,
-        })
-        .await?
-    }
 }
 
 impl Drop for Store {
@@ -202,6 +221,33 @@ impl Drop for Store {
 mod tests {
     use super::*;
     use std::num::NonZeroU64;
+
+    #[tokio::test]
+    async fn concurrent_conditional_sets_have_one_winner() {
+        use crate::{SetCondition, SetOptions};
+
+        let store = Store::start_configured(StoreConfig::default()).unwrap();
+        let key = Bytes::from_static(b"winner");
+        let options = SetOptions {
+            condition: SetCondition::IfMissing,
+            return_previous: true,
+            ..SetOptions::default()
+        };
+        let (first, second) = tokio::join!(
+            store.set_with_options(key.clone(), Bytes::from_static(b"first"), options),
+            store.set_with_options(key.clone(), Bytes::from_static(b"second"), options),
+        );
+        let (first, second) = (first.unwrap(), second.unwrap());
+        assert_ne!(first.applied, second.applied);
+        let (winner, loser, expected) = if first.applied {
+            (first, second, b"first".as_slice())
+        } else {
+            (second, first, b"second".as_slice())
+        };
+        assert!(winner.previous.is_none());
+        assert_eq!(loser.previous.unwrap().as_ref(), expected);
+        assert_eq!(store.get(key).await.unwrap().unwrap().as_ref(), expected);
+    }
 
     #[test]
     fn unrepresentable_initial_capacity_returns_a_startup_error() {

@@ -5,7 +5,7 @@ use crate::{StoreConfig, StoreError};
 use crossfire::{RecvTimeoutError, Rx, mpsc};
 use std::io;
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 /// Prepares a shard and starts its dedicated worker thread.
 pub(crate) fn spawn_shard(
@@ -55,18 +55,11 @@ pub(super) fn run_shard_loop(inbox: Rx<mpsc::Array<ShardRequest>>, mut shard: Sh
             ShardCommand::Set {
                 key,
                 value,
-                ttl,
+                options,
                 reply,
             } => {
-                let now = clock.elapsed();
-                let expires_at = match ttl {
-                    None => Ok(None),
-                    Some(ttl) if ttl.is_zero() => Err(StoreError::InvalidTtl),
-                    Some(ttl) => now.checked_add(ttl).map(Some).ok_or(StoreError::InvalidTtl),
-                };
-
                 let result =
-                    expires_at.and_then(|expires_at| shard.set(key, value, expires_at, now));
+                    shard.set_with_options(key, value, options, clock.elapsed(), SystemTime::now);
                 let _ = reply.try_send(result);
             }
             ShardCommand::Get { key, reply } => {
@@ -103,6 +96,7 @@ pub(super) fn run_shard_loop(inbox: Rx<mpsc::Array<ShardRequest>>, mut shard: Sh
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::SetOptions;
     use bytes::Bytes;
     use crossfire::spsc;
     use std::time::Duration;
@@ -123,7 +117,7 @@ mod tests {
                     ShardCommand::Set {
                         key: Bytes::from_static(b"k"),
                         value,
-                        ttl: None,
+                        options: SetOptions::default(),
                         reply: applied,
                     }
                     .into(),

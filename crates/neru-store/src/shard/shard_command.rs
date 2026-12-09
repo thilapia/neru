@@ -1,12 +1,12 @@
 use crate::storage::Ttl;
-use crate::{ReadLease, ShardStats, StoreError};
+use crate::{ReadLease, SetOptions, SetOutcome, ShardStats, StoreError};
 use bytes::Bytes;
 use crossfire::{Tx, spsc};
 use std::time::Duration;
 
 /// Commands that can be executed against a shard.
 pub(crate) enum ShardCommand {
-    /// Writes a value with an optional lifetime.
+    /// Evaluates SET options and writes the value if the condition allows it.
     Set {
         /// Binary key to insert or replace.
         key: Bytes,
@@ -14,11 +14,11 @@ pub(crate) enum ShardCommand {
         /// Incoming value to copy into charged backing on admission.
         value: Bytes,
 
-        /// Lifetime measured from application of the write, or no expiration.
-        ttl: Option<Duration>,
+        /// Condition, expiration, and previous-value options for the write.
+        options: SetOptions,
 
-        /// Acknowledges the applied write or returns its rejection error.
-        reply: Tx<spsc::Array<Result<(), StoreError>>>,
+        /// Returns the write outcome or its rejection error.
+        reply: Tx<spsc::Array<Result<SetOutcome, StoreError>>>,
     },
 
     /// Acquires a lease on the current live value.

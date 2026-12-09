@@ -2,11 +2,14 @@ use super::budget::ShardBudget;
 use super::clock::Clock;
 use crate::shard::ExpirationIndex;
 use crate::storage::{ChargedBacking, Ttl};
-use crate::{Entry, EvictionPolicy, ReadLease, ShardStats, StoreConfig, StoreError};
+use crate::{
+    Entry, EvictionPolicy, ReadLease, SetCondition, SetExpiry, SetOptions, SetOutcome, ShardStats,
+    StoreConfig, StoreError,
+};
 use ahash::RandomState;
 use bytes::Bytes;
 use std::collections::{HashMap, TryReserveError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 /// All the entries owned by a single shard.
 pub(crate) struct ShardCore {
@@ -72,6 +75,50 @@ impl ShardCore {
     /// Removes one configured batch of expired entries.
     pub(super) fn purge_due(&mut self, now: Duration) {
         self.purge_expired(now, self.expiration_batch_limit);
+    }
+
+    /// Evaluates SET options and applies the admitted write without leaving the shard.
+    pub(super) fn set_with_options(
+        &mut self,
+        key: Bytes,
+        value: Bytes,
+        options: SetOptions,
+        now: Duration,
+        wall_time: impl FnOnce() -> SystemTime,
+    ) -> Result<SetOutcome, StoreError> {
+        let live = if options.condition != SetCondition::Always
+            || options.return_previous
+            || options.expiry == SetExpiry::Keep
+        {
+            self.entries
+                .get(key.as_ref())
+                .filter(|entry| entry.is_live_at(now))
+        } else {
+            None
+        };
+        let expires_at = options
+            .expiry
+            .deadline(now, live.and_then(Entry::deadline), wall_time)?;
+        let applied = match options.condition {
+            SetCondition::Always => true,
+            SetCondition::IfMissing => live.is_none(),
+            SetCondition::IfPresent => live.is_some(),
+        };
+        let previous = if options.return_previous {
+            live.map(Entry::lease)
+        } else {
+            None
+        };
+
+        if applied {
+            if expires_at.is_some_and(|deadline| deadline <= now) {
+                self.del(key.as_ref(), now);
+            } else {
+                self.set(key, value, expires_at, now)?;
+            }
+        }
+
+        Ok(SetOutcome { applied, previous })
     }
 
     /// Creates or updates an entry, reclaiming expired entries before optional live eviction.
@@ -306,6 +353,98 @@ impl ShardCore {
 mod tests {
     use super::*;
     use std::num::NonZeroU64;
+    use std::time::UNIX_EPOCH;
+
+    #[test]
+    fn conditional_set_keeps_deadline_and_returns_the_previous_value() {
+        use crate::{SetCondition, SetExpiry, SetOptions};
+
+        let mut shard = shard_with_limit(NonZeroU64::MAX);
+        let key = Bytes::from_static(b"k");
+        let deadline = Duration::from_secs(10);
+        let now = Duration::from_secs(5);
+        let options = SetOptions {
+            condition: SetCondition::IfPresent,
+            expiry: SetExpiry::Keep,
+            return_previous: true,
+        };
+        let missing = shard
+            .set_with_options(
+                key.clone(),
+                Bytes::from_static(b"new"),
+                options,
+                now,
+                || UNIX_EPOCH,
+            )
+            .unwrap();
+        assert!(!missing.applied);
+        assert!(missing.previous.is_none());
+
+        shard
+            .set(
+                key.clone(),
+                Bytes::from_static(b"old"),
+                Some(deadline),
+                Duration::ZERO,
+            )
+            .unwrap();
+        let result = shard
+            .set_with_options(
+                key.clone(),
+                Bytes::from_static(b"new"),
+                options,
+                now,
+                || UNIX_EPOCH,
+            )
+            .unwrap();
+        assert!(result.applied);
+        assert_eq!(result.previous.unwrap().as_ref(), b"old");
+        assert_eq!(shard.get(&key, now).unwrap().as_ref(), b"new");
+        assert_eq!(shard.ttl(&key, now), Ttl::Remaining(deadline - now));
+        assert_eq!(shard.purge_expired(deadline, 1), 1);
+    }
+
+    #[test]
+    fn absolute_set_translates_the_deadline_and_can_expire_immediately() {
+        use crate::{SetCondition, SetExpiry, SetOptions};
+
+        let mut shard = shard_with_limit(NonZeroU64::MAX);
+        let key = Bytes::from_static(b"k");
+        let now = Duration::from_secs(5);
+        let wall = || UNIX_EPOCH + Duration::from_secs(100);
+        let outcome = shard
+            .set_with_options(
+                key.clone(),
+                Bytes::from_static(b"old"),
+                SetOptions {
+                    expiry: SetExpiry::UnixTime(Duration::from_secs(102)),
+                    ..SetOptions::default()
+                },
+                now,
+                wall,
+            )
+            .unwrap();
+        assert!(outcome.applied);
+        assert_eq!(shard.ttl(&key, now), Ttl::Remaining(Duration::from_secs(2)));
+
+        let old = shard
+            .set_with_options(
+                key.clone(),
+                Bytes::from_static(b"unused"),
+                SetOptions {
+                    condition: SetCondition::IfPresent,
+                    expiry: SetExpiry::UnixTime(Duration::from_secs(100)),
+                    return_previous: true,
+                },
+                now,
+                wall,
+            )
+            .unwrap();
+        assert!(old.applied);
+        assert_eq!(old.previous.unwrap().as_ref(), b"old");
+        assert!(shard.get(&key, now).is_none());
+        assert_eq!(shard.stats().charged_bytes, 0);
+    }
 
     fn shard_with_limit(byte_limit_per_shard: NonZeroU64) -> ShardCore {
         ShardCore::with_config(StoreConfig {
@@ -652,7 +791,10 @@ mod tests {
                     ShardCommand::Set {
                         key: Bytes::from_static(b"k"),
                         value: Bytes::from_static(b"hello"),
-                        ttl: Some(Duration::from_millis(20)),
+                        options: SetOptions {
+                            expiry: SetExpiry::Relative(Duration::from_millis(20)),
+                            ..SetOptions::default()
+                        },
                         reply,
                     }
                     .into(),
