@@ -1,12 +1,13 @@
 use super::ReadLease;
 use crate::storage::Ttl;
 use bytes::Bytes;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// The value currently stored for a key.
 pub struct Entry {
     /// Immutable value handle shared with read leases.
-    value: Bytes,
+    value: Arc<Bytes>,
 
     /// Deadline on the owning shard's elapsed clock, or no expiration.
     expires_at: Option<Duration>,
@@ -20,14 +21,25 @@ impl Entry {
 
     /// Acquire a read-only owned view for the value.
     pub fn lease(&self) -> ReadLease {
-        // This actually does not clone the underlying buffer, only the handle, just like an Arc.
-        ReadLease::new(self.value.clone())
+        ReadLease::new(Arc::clone(&self.value))
+    }
+
+    /// Reports whether any read lease shares this entry's value handle.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by the upcoming eviction policy")
+    )]
+    pub(crate) fn has_outstanding_leases(&self) -> bool {
+        Arc::strong_count(&self.value) > 1
     }
 
     /// Takes the ownership of the value without copying, cloning, or moving the underlying buffer
     /// and sets a deadline (TTL).
     pub(crate) fn with_deadline(value: Bytes, expires_at: Option<Duration>) -> Self {
-        Self { value, expires_at }
+        Self {
+            value: Arc::new(value),
+            expires_at,
+        }
     }
 
     /// Validate if an entry is alive at a certain moment in time.
@@ -58,6 +70,22 @@ impl Entry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entry_tracks_outstanding_leases_until_the_last_one_drops() {
+        let entry = Entry::new(Bytes::from_static(b"value"));
+        assert!(!entry.has_outstanding_leases());
+
+        let first = entry.lease();
+        let second = entry.lease();
+        assert!(entry.has_outstanding_leases());
+
+        drop(first);
+        assert!(entry.has_outstanding_leases());
+
+        drop(second);
+        assert!(!entry.has_outstanding_leases());
+    }
 
     #[test]
     fn lease_keeps_the_original_buffer_alive_after_entry_is_dropped() {
