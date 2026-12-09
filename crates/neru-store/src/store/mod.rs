@@ -4,7 +4,7 @@ mod shard_stats;
 pub use error::StoreError;
 pub use shard_stats::ShardStats;
 
-use crate::dispatch::ShardRouter;
+use crate::dispatch::{RequestBudget, ShardRequest, ShardRouter};
 use crate::shard::{ShardCommand, run_shard};
 use crate::storage::Ttl;
 use crate::{ReadLease, StoreConfig};
@@ -25,7 +25,10 @@ pub struct Store {
     router: ShardRouter,
 
     /// Bounded command senders indexed by shard.
-    inboxes: Vec<MAsyncTx<mpsc::Array<ShardCommand>>>,
+    inboxes: Vec<MAsyncTx<mpsc::Array<ShardRequest>>>,
+
+    /// Optional byte admission budgets indexed by shard.
+    request_budgets: Option<Vec<Arc<RequestBudget>>>,
 
     /// Worker handles joined when the store shuts down.
     workers: Vec<JoinHandle<()>>,
@@ -52,6 +55,11 @@ impl Store {
         let mut store = Self {
             router: ShardRouter::new(shard_count),
             inboxes: Vec::with_capacity(shard_count.get()),
+            request_budgets: config.queued_request_bytes_per_shard.map(|limit| {
+                (0..shard_count.get())
+                    .map(|_| RequestBudget::new(limit))
+                    .collect()
+            }),
             workers: Vec::with_capacity(shard_count.get()),
         };
 
@@ -126,9 +134,13 @@ impl Store {
         let mut snapshots = Vec::with_capacity(self.inboxes.len());
 
         for shard in 0..self.inboxes.len() {
-            let snapshot = self
+            let mut snapshot = self
                 .submit(shard, |reply| ShardCommand::Stats { reply })
                 .await?;
+            snapshot.queued_request_bytes = self
+                .request_budgets
+                .as_ref()
+                .map(|budgets| budgets[shard].used());
             snapshots.push(snapshot);
         }
 
@@ -142,9 +154,17 @@ impl Store {
         make_command: impl FnOnce(Tx<spsc::Array<T>>) -> ShardCommand,
     ) -> Result<T, StoreError> {
         let (reply, completion) = spsc::bounded_blocking_async(1);
+        let command = make_command(reply);
+        let permit = if let Some(budgets) = &self.request_budgets
+            && command.payload_bytes() != 0
+        {
+            Some(budgets[shard].acquire(command.payload_bytes()).await?)
+        } else {
+            None
+        };
 
         self.inboxes[shard]
-            .send(make_command(reply))
+            .send(ShardRequest::new(command, permit))
             .await
             .map_err(|_| StoreError::InboxClosed)?;
 
@@ -269,6 +289,7 @@ mod tests {
                     expired_entries: 0,
                     evicted_entries: 0,
                     rejected_writes: 0,
+                    queued_request_bytes: None,
                 },
                 ShardStats {
                     byte_limit: 4,
@@ -277,6 +298,7 @@ mod tests {
                     expired_entries: 0,
                     evicted_entries: 0,
                     rejected_writes: 0,
+                    queued_request_bytes: None,
                 },
             ]
         );
@@ -348,6 +370,27 @@ mod tests {
         let stats = store.stats().await.unwrap()[0];
         assert_eq!(stats.evicted_entries, 2);
         assert_eq!(stats.rejected_writes, 1);
+    }
+
+    #[tokio::test]
+    async fn request_larger_than_its_inbox_budget_is_rejected() {
+        let store = Store::start_configured(StoreConfig {
+            queued_request_bytes_per_shard: NonZeroU64::new(4),
+            ..StoreConfig::default()
+        })
+        .unwrap();
+        let key = Bytes::from_static(b"k");
+
+        assert!(matches!(
+            store.set(key.clone(), Bytes::from_static(b"abcd")).await,
+            Err(StoreError::RequestTooLarge)
+        ));
+        assert!(store.get(key.clone()).await.unwrap().is_none());
+        store.set(key, Bytes::from_static(b"abc")).await.unwrap();
+        assert_eq!(
+            store.stats().await.unwrap()[0].queued_request_bytes,
+            Some(0)
+        );
     }
 
     #[tokio::test]

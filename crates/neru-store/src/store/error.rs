@@ -14,4 +14,7 @@ pub enum StoreError {
 
     #[error("the shard byte limit was reached")]
     MemoryLimitReached,
+
+    #[error("the request is larger than the shard inbox byte limit")]
+    RequestTooLarge,
 }

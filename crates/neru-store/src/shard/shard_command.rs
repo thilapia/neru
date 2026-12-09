@@ -65,3 +65,17 @@ pub(crate) enum ShardCommand {
         reply: Tx<spsc::Array<ShardStats>>,
     },
 }
+
+impl ShardCommand {
+    /// Returns the logical key and value bytes carried by the command.
+    pub(crate) fn payload_bytes(&self) -> u64 {
+        match self {
+            Self::Set { key, value, .. } => key.len() as u64 + value.len() as u64,
+            Self::Get { key, .. }
+            | Self::Del { key, .. }
+            | Self::Ttl { key, .. }
+            | Self::Expire { key, .. } => key.len() as u64,
+            Self::Stats { .. } => 0,
+        }
+    }
+}

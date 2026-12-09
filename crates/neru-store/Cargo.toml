@@ -23,6 +23,7 @@ ahash = { workspace = true }
 
 # error handling
 thiserror = { workspace = true }
+event-listener = "5.4"
 
 [dev-dependencies]
 tokio = { workspace = true }

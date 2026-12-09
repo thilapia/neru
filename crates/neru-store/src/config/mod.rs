@@ -14,6 +14,9 @@ pub struct StoreConfig {
     /// Maximum buffered commands per shard when using the configured queue depth.
     pub queue_depth: NonZeroUsize,
 
+    /// Maximum logical key and value bytes admitted to each shard inbox, if enabled.
+    pub queued_request_bytes_per_shard: Option<NonZeroU64>,
+
     /// Maximum expired entries removed in one maintenance or admission pass.
     pub expiration_batch_limit: NonZeroUsize,
 
@@ -30,6 +33,7 @@ impl Default for StoreConfig {
             shard_count: NonZeroUsize::new(1).unwrap(),
             byte_limit_per_shard: NonZeroU64::new(64 * 1024 * 1024).unwrap(),
             queue_depth: NonZeroUsize::new(64).unwrap(),
+            queued_request_bytes_per_shard: None,
             expiration_batch_limit: NonZeroUsize::new(64).unwrap(),
             eviction_policy: EvictionPolicy::default(),
             eviction_scan_limit: NonZeroUsize::new(128).unwrap(),

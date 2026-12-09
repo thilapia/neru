@@ -281,6 +281,7 @@ impl ShardCore {
             expired_entries: self.expired_entries,
             evicted_entries: self.evicted_entries,
             rejected_writes: self.rejected_writes,
+            queued_request_bytes: None,
         }
     }
 }
@@ -637,7 +638,8 @@ mod tests {
                         value: Bytes::from_static(b"hello"),
                         ttl: Some(Duration::from_millis(20)),
                         reply,
-                    },
+                    }
+                    .into(),
                     timeout
                 )
                 .is_ok()

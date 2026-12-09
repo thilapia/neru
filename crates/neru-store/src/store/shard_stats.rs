@@ -18,4 +18,7 @@ pub struct ShardStats {
 
     /// Writes rejected by the shard's backing-byte limit.
     pub rejected_writes: u64,
+
+    /// Logical request bytes holding inbox permits, or `None` if the limit is disabled.
+    pub queued_request_bytes: Option<u64>,
 }

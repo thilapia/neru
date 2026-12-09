@@ -1,4 +1,5 @@
 use super::ShardCommand;
+use crate::dispatch::ShardRequest;
 use crate::shard::shard_core::ShardCore;
 use crate::{StoreConfig, StoreError};
 use crossfire::{RecvTimeoutError, Rx, mpsc};
@@ -8,12 +9,12 @@ use std::time::{Duration, Instant};
 const MAX_DEADLINE_WAIT: Duration = Duration::from_secs(60);
 
 /// Creates a shard and runs it on the calling worker thread until the inbox closes.
-pub(crate) fn run_shard(inbox: Rx<mpsc::Array<ShardCommand>>, config: StoreConfig) {
+pub(crate) fn run_shard(inbox: Rx<mpsc::Array<ShardRequest>>, config: StoreConfig) {
     run_shard_loop(inbox, ShardCore::with_config(config));
 }
 
 /// Handles queued commands and bounded expiration passes on the owning thread.
-pub(super) fn run_shard_loop(inbox: Rx<mpsc::Array<ShardCommand>>, mut shard: ShardCore) {
+pub(super) fn run_shard_loop(inbox: Rx<mpsc::Array<ShardRequest>>, mut shard: ShardCore) {
     let clock = Instant::now();
 
     loop {
@@ -35,13 +36,13 @@ pub(super) fn run_shard_loop(inbox: Rx<mpsc::Array<ShardCommand>>, mut shard: Sh
             None => inbox.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
 
-        let command = match received {
-            Ok(command) => command,
+        let request = match received {
+            Ok(request) => request,
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => break,
         };
 
-        match command {
+        match request.command {
             ShardCommand::Set {
                 key,
                 value,
@@ -115,7 +116,8 @@ mod tests {
                         value,
                         ttl: None,
                         reply: applied,
-                    },
+                    }
+                    .into(),
                     timeout,
                 )
                 .is_ok()
@@ -134,7 +136,8 @@ mod tests {
                     ShardCommand::Get {
                         key: Bytes::from_static(b"k"),
                         reply,
-                    },
+                    }
+                    .into(),
                     timeout,
                 )
                 .is_ok()
