@@ -1,6 +1,8 @@
 mod error;
+mod shard_stats;
 
 pub use error::StoreError;
+pub use shard_stats::ShardStats;
 
 use crate::dispatch::ShardRouter;
 use crate::shard::{ShardCommand, run_shard};
@@ -14,13 +16,27 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 use std::{io, thread};
 
+/// Shared handle to an in-memory store with one dedicated worker thread per shard.
+///
+/// Commands await inbox capacity and a reply. Dropping the final shared handle closes the inboxes
+/// and waits for the workers to finish.
 pub struct Store {
+    /// Selects the shard inbox for each binary key.
     router: ShardRouter,
+
+    /// Bounded command senders indexed by shard.
     inboxes: Vec<MAsyncTx<mpsc::Array<ShardCommand>>>,
+
+    /// Worker handles joined when the store shuts down.
     workers: Vec<JoinHandle<()>>,
 }
 
 impl Store {
+    /// Starts the configured shards with up to `queue_depth` buffered commands per inbox.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if a worker thread cannot be started.
     pub fn start(config: StoreConfig, queue_depth: NonZeroUsize) -> io::Result<Arc<Self>> {
         let shard_count = config.shard_count;
         let mut store = Self {
@@ -44,13 +60,17 @@ impl Store {
         Ok(Arc::new(store))
     }
 
-    /// Stores a value and waits for the shard to acknowledge the write.
+    /// Stores a persistent value, clearing any previous TTL on success.
+    ///
+    /// Returns when the shard acknowledges the write. A byte-limit rejection preserves the previous
+    /// value and its deadline.
     pub async fn set(&self, key: Bytes, value: Bytes) -> Result<(), StoreError> {
         self.submit_set(key, value, None).await
     }
 
-    /// Stores a value with a expiration time (TTL) and waits for the shard to acknowledge the
-    /// write.
+    /// Stores a value with a lifetime measured from when the shard applies the write.
+    ///
+    /// A zero lifetime or unrepresentable deadline returns [`StoreError::InvalidTtl`].
     pub async fn set_with_ttl(
         &self,
         key: Bytes,
@@ -60,34 +80,53 @@ impl Store {
         self.submit_set(key, value, Some(ttl)).await
     }
 
-    /// Returns a lease for the value if the key exists.
+    /// Returns a lease for a live value, or `None` if the key is missing or expired.
     pub async fn get(&self, key: Bytes) -> Result<Option<ReadLease>, StoreError> {
         let shard = self.router.shard_index(key.as_ref());
         self.submit(shard, |reply| ShardCommand::Get { key, reply })
             .await
     }
 
-    /// Removes a key and returns whether it was present.
+    /// Removes a key and returns whether it was live at the time of removal.
     pub async fn del(&self, key: Bytes) -> Result<bool, StoreError> {
         let shard = self.router.shard_index(key.as_ref());
         self.submit(shard, |reply| ShardCommand::Del { key, reply })
             .await
     }
 
-    /// Returns the TTL status for a entry in the store.
+    /// Returns the expiration status of a key when its shard handles the query.
     pub async fn ttl(&self, key: Bytes) -> Result<Ttl, StoreError> {
         let shard = self.router.shard_index(key.as_ref());
         self.submit(shard, |reply| ShardCommand::Ttl { key, reply })
             .await
     }
 
-    /// Set the expiration deadline for an entry.
+    /// Sets a live key's lifetime from the time the shard handles the command.
+    ///
+    /// A zero lifetime deletes the key immediately. A missing or expired key returns `false`.
     pub async fn expire(&self, key: Bytes, ttl: Duration) -> Result<bool, StoreError> {
         let shard = self.router.shard_index(key.as_ref());
         self.submit(shard, |reply| ShardCommand::Expire { key, ttl, reply })
             .await?
     }
 
+    /// Returns one snapshot per shard in routing order.
+    ///
+    /// Each shard takes its snapshot when it handles its own request.
+    pub async fn stats(&self) -> Result<Vec<ShardStats>, StoreError> {
+        let mut snapshots = Vec::with_capacity(self.inboxes.len());
+
+        for shard in 0..self.inboxes.len() {
+            let snapshot = self
+                .submit(shard, |reply| ShardCommand::Stats { reply })
+                .await?;
+            snapshots.push(snapshot);
+        }
+
+        Ok(snapshots)
+    }
+
+    /// Sends one command to a shard and awaits its result on a one-slot reply channel.
     async fn submit<T: Send + 'static>(
         &self,
         shard: usize,
@@ -103,6 +142,7 @@ impl Store {
         completion.recv().await.map_err(|_| StoreError::ReplyLost)
     }
 
+    /// Routes a write and returns the worker's admission result.
     async fn submit_set(
         &self,
         key: Bytes,
@@ -165,6 +205,47 @@ mod tests {
 
         assert_eq!(store.get(first).await.unwrap().unwrap().as_ref(), b"a");
         assert_eq!(store.get(second).await.unwrap().unwrap().as_ref(), b"b");
+    }
+
+    #[tokio::test]
+    async fn stats_report_each_shards_budget_in_routing_order() {
+        let store = Store::start(
+            StoreConfig {
+                shard_count: NonZeroUsize::new(2).unwrap(),
+                byte_limit_per_shard: NonZeroU64::new(4).unwrap(),
+            },
+            NonZeroUsize::MIN,
+        )
+        .unwrap();
+
+        let key_for_shard = |index| {
+            (0..=u8::MAX)
+                .map(|byte| [byte])
+                .find(|key| store.router.shard_index(key) == index)
+                .map(|key| Bytes::copy_from_slice(&key))
+                .expect("a key routed to the requested shard")
+        };
+        let first = key_for_shard(0);
+        let second = key_for_shard(1);
+
+        store.set(first, Bytes::from_static(b"abc")).await.unwrap();
+        store.set(second, Bytes::from_static(b"x")).await.unwrap();
+
+        assert_eq!(
+            store.stats().await.unwrap(),
+            [
+                ShardStats {
+                    byte_limit: 4,
+                    charged_bytes: 4,
+                    resident_entries: 1,
+                },
+                ShardStats {
+                    byte_limit: 4,
+                    charged_bytes: 2,
+                    resident_entries: 1,
+                },
+            ]
+        );
     }
 
     #[tokio::test]
@@ -251,6 +332,11 @@ mod tests {
         let lease = store.get(key.clone()).await.unwrap().unwrap();
         assert!(store.del(key.clone()).await.unwrap());
 
+        let snapshot = store.stats().await.unwrap()[0];
+        assert_eq!(snapshot.byte_limit, 6);
+        assert_eq!(snapshot.resident_entries, 0);
+        assert_eq!(snapshot.charged_bytes, 5);
+
         assert!(matches!(
             store.set(key.clone(), value.clone()).await,
             Err(StoreError::MemoryLimitReached)
@@ -259,6 +345,7 @@ mod tests {
 
         drop(lease);
 
+        assert_eq!(store.stats().await.unwrap()[0].charged_bytes, 0);
         store.set(key, value).await.unwrap();
     }
 }

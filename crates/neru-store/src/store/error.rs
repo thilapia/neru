@@ -1,5 +1,6 @@
 use thiserror::Error;
 
+/// An error returned when submitting or executing a store command.
 #[derive(Debug, Error)]
 pub enum StoreError {
     #[error("the shard inbox is closed")]

@@ -3,12 +3,19 @@ use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Owns a compact payload and credits its shard when the final handle drops.
 pub(crate) struct ChargedBacking {
+    /// Payload whose length matches the reserved backing bytes.
     buffer: Box<[u8]>,
+
+    /// Shard counter that receives credit once this buffer has been freed.
     returned_bytes: Arc<AtomicU64>,
 }
 
 impl ChargedBacking {
+    /// Copies a payload into shared immutable backing after the caller reserves its length.
+    ///
+    /// An empty payload needs no allocation or return credit.
     pub(crate) fn copy_from_slice(payload: &[u8], returned_bytes: Arc<AtomicU64>) -> Bytes {
         if payload.is_empty() {
             return Bytes::new();

@@ -1,3 +1,8 @@
+//! An in-memory key-value store with dedicated shard threads and async commands.
+//!
+//! Each shard enforces its own backing-byte limit. Read leases can keep immutable
+//! values alive after their keys are replaced, deleted, or expired.
+
 mod config;
 mod dispatch;
 mod shard;
@@ -6,4 +11,4 @@ mod store;
 
 pub use config::StoreConfig;
 pub use storage::{Entry, ReadLease};
-pub use store::{Store, StoreError};
+pub use store::{ShardStats, Store, StoreError};

@@ -5,13 +5,18 @@ use crossfire::{RecvTimeoutError, Rx, mpsc};
 use std::num::NonZeroU64;
 use std::time::{Duration, Instant};
 
+/// Maximum number of due entries removed before checking the inbox again.
 const EXPIRATION_BATCH_LIMIT: usize = 64;
+
+/// Caps each timed inbox wait while a deadline is scheduled.
 const MAX_DEADLINE_WAIT: Duration = Duration::from_secs(60);
 
+/// Creates a shard and runs it on the calling worker thread until the inbox closes.
 pub(crate) fn run_shard(inbox: Rx<mpsc::Array<ShardCommand>>, byte_limit: NonZeroU64) {
     run_shard_loop(inbox, ShardCore::new(byte_limit));
 }
 
+/// Handles queued commands and bounded expiration passes on the owning thread.
 pub(super) fn run_shard_loop(inbox: Rx<mpsc::Array<ShardCommand>>, mut shard: ShardCore) {
     let clock = Instant::now();
 
@@ -83,6 +88,9 @@ pub(super) fn run_shard_loop(inbox: Rx<mpsc::Array<ShardCommand>>, mut shard: Sh
                 };
 
                 let _ = reply.try_send(result);
+            }
+            ShardCommand::Stats { reply } => {
+                let _ = reply.try_send(shard.stats());
             }
         }
     }

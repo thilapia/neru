@@ -5,7 +5,10 @@ use std::time::Duration;
 
 /// The value currently stored for a key.
 pub struct Entry {
+    /// Immutable value handle shared with read leases.
     value: Bytes,
+
+    /// Deadline on the owning shard's elapsed clock, or no expiration.
     expires_at: Option<Duration>,
 }
 

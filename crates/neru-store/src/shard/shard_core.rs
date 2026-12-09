@@ -1,7 +1,7 @@
 use super::budget::ShardBudget;
 use crate::shard::ExpirationIndex;
 use crate::storage::{ChargedBacking, Ttl};
-use crate::{Entry, ReadLease, StoreError};
+use crate::{Entry, ReadLease, ShardStats, StoreError};
 use ahash::RandomState;
 use bytes::Bytes;
 use std::collections::HashMap;
@@ -10,12 +10,18 @@ use std::time::Duration;
 
 /// All the entries owned by a single shard.
 pub(crate) struct ShardCore {
+    /// Resident entries indexed by binary key, including entries awaiting purge.
     entries: HashMap<Bytes, Entry, RandomState>,
+
+    /// One scheduled deadline per resident entry with an expiration.
     expirations: ExpirationIndex,
+
+    /// Capacity accounting for resident and leased backing storage.
     budget: ShardBudget,
 }
 
 impl ShardCore {
+    /// Creates an empty shard with the given backing-byte limit.
     pub(crate) fn new(byte_limit: NonZeroU64) -> Self {
         Self {
             entries: HashMap::with_hasher(RandomState::new()),
@@ -140,6 +146,17 @@ impl ShardCore {
     pub(crate) fn next_deadline(&self) -> Option<Duration> {
         self.expirations.next_deadline()
     }
+
+    /// Applies byte credits and reports the resident entry count and backing usage.
+    pub(crate) fn stats(&mut self) -> ShardStats {
+        let (charged_bytes, byte_limit) = self.budget.usage();
+
+        ShardStats {
+            byte_limit,
+            charged_bytes,
+            resident_entries: self.entries.len(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -258,6 +275,26 @@ mod tests {
         assert_eq!(shard.get(&key, Duration::ZERO).unwrap().as_ref(), b"first");
         assert_eq!(shard.ttl(&key, Duration::ZERO), Ttl::Remaining(deadline));
         assert_eq!(shard.purge_expired(deadline, 1), 1);
+    }
+
+    #[test]
+    fn stats_count_expired_entries_until_they_are_purged() {
+        let mut shard = ShardCore::new(NonZeroU64::new(6).unwrap());
+        let key = Bytes::from_static(b"k");
+        let deadline = Duration::from_secs(5);
+        shard
+            .set(key.clone(), Bytes::from_static(b"value"), Some(deadline))
+            .unwrap();
+
+        assert!(shard.get(&key, deadline).is_none());
+        let before_purge = shard.stats();
+        assert_eq!(before_purge.resident_entries, 1);
+        assert_eq!(before_purge.charged_bytes, 6);
+
+        assert_eq!(shard.purge_expired(deadline, 1), 1);
+        let after_purge = shard.stats();
+        assert_eq!(after_purge.resident_entries, 0);
+        assert_eq!(after_purge.charged_bytes, 0);
     }
 
     #[test]

@@ -3,11 +3,15 @@ use std::num::NonZeroUsize;
 
 /// Routes a key operation to a specific shard.
 pub(crate) struct ShardRouter {
+    /// Fixed number of shard inboxes available for routing.
     shard_count: NonZeroUsize,
+
+    /// Hash seed retained for the lifetime of this router.
     hasher: RandomState,
 }
 
 impl ShardRouter {
+    /// Creates a router with a fresh hash seed and a fixed shard count.
     pub(crate) fn new(shard_count: NonZeroUsize) -> Self {
         Self {
             shard_count,
