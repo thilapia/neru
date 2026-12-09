@@ -1,5 +1,6 @@
 use super::clock_slot::ClockSlot;
 use bytes::Bytes;
+use std::collections::TryReserveError;
 use std::num::NonZeroUsize;
 
 /// Dense second-chance ring indexed by the shard's resident entries.
@@ -22,6 +23,11 @@ impl Clock {
             cursor: 0,
             scan_limit: scan_limit.get(),
         }
+    }
+
+    /// Preallocates room for the requested number of additional entries.
+    pub(super) fn try_reserve(&mut self, additional: usize) -> Result<(), TryReserveError> {
+        self.slots.try_reserve(additional)
     }
 
     /// Registers a new key and returns the slot stored in its map entry.

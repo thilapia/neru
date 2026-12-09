@@ -5,7 +5,7 @@ use crate::storage::{ChargedBacking, Ttl};
 use crate::{Entry, EvictionPolicy, ReadLease, ShardStats, StoreConfig, StoreError};
 use ahash::RandomState;
 use bytes::Bytes;
-use std::collections::HashMap;
+use std::collections::{HashMap, TryReserveError};
 use std::time::Duration;
 
 /// All the entries owned by a single shard.
@@ -21,6 +21,9 @@ pub(crate) struct ShardCore {
 
     /// Maximum entries removed by a single expiration pass.
     expiration_batch_limit: usize,
+
+    /// Maximum wait before reconsidering a scheduled deadline.
+    pub(super) maintenance_interval: Duration,
 
     /// Second-chance state for shards configured to evict live keys.
     clock: Option<Clock>,
@@ -43,6 +46,9 @@ impl ShardCore {
             expirations: ExpirationIndex::default(),
             budget: ShardBudget::new(config.byte_limit_per_shard),
             expiration_batch_limit: config.expiration_batch_limit.get(),
+            maintenance_interval: Duration::from_millis(
+                config.maintenance_interval_ms.get().into(),
+            ),
             clock: match config.eviction_policy {
                 EvictionPolicy::NoEviction => None,
                 EvictionPolicy::Clock => Some(Clock::new(config.eviction_scan_limit)),
@@ -51,6 +57,16 @@ impl ShardCore {
             evicted_entries: 0,
             rejected_writes: 0,
         }
+    }
+
+    /// Reserves indexing capacity without charging the backing-byte budget.
+    pub(super) fn try_reserve_entries(&mut self, additional: usize) -> Result<(), TryReserveError> {
+        self.entries.try_reserve(additional)?;
+        if let Some(clock) = &mut self.clock {
+            clock.try_reserve(additional)?;
+        }
+
+        Ok(())
     }
 
     /// Removes one configured batch of expired entries.

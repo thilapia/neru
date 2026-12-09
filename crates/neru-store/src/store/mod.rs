@@ -5,16 +5,16 @@ pub use error::StoreError;
 pub use shard_stats::ShardStats;
 
 use crate::dispatch::{RequestBudget, ShardRequest, ShardRouter};
-use crate::shard::{ShardCommand, run_shard};
+use crate::shard::{ShardCommand, spawn_shard};
 use crate::storage::Ttl;
 use crate::{ReadLease, StoreConfig};
 use bytes::Bytes;
 use crossfire::{MAsyncTx, Tx, mpsc, spsc};
+use std::io;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
-use std::{io, thread};
 
 /// Shared handle to an in-memory store with one dedicated worker thread per shard.
 ///
@@ -39,7 +39,7 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns an I/O error if a worker thread cannot be started.
+    /// Returns an I/O error if initial capacity cannot be reserved or a worker cannot be started.
     pub fn start(mut config: StoreConfig, queue_depth: NonZeroUsize) -> io::Result<Arc<Self>> {
         config.queue_depth = queue_depth;
         Self::start_configured(config)
@@ -49,7 +49,7 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns an I/O error if a worker thread cannot be started.
+    /// Returns an I/O error if initial capacity cannot be reserved or a worker cannot be started.
     pub fn start_configured(config: StoreConfig) -> io::Result<Arc<Self>> {
         let shard_count = config.shard_count;
         let mut store = Self {
@@ -66,9 +66,7 @@ impl Store {
         for index in 0..shard_count.get() {
             let (sender, receiver) = mpsc::bounded_async_blocking(config.queue_depth.get());
 
-            let worker = thread::Builder::new()
-                .name(format!("neru-shard-{index}"))
-                .spawn(move || run_shard(receiver, config))?;
+            let worker = spawn_shard(index, receiver, config)?;
 
             store.inboxes.push(sender);
             store.workers.push(worker);
@@ -204,6 +202,15 @@ impl Drop for Store {
 mod tests {
     use super::*;
     use std::num::NonZeroU64;
+
+    #[test]
+    fn unrepresentable_initial_capacity_returns_a_startup_error() {
+        let result = Store::start_configured(StoreConfig {
+            initial_entries_per_shard: usize::MAX,
+            ..StoreConfig::default()
+        });
+        assert!(result.is_err());
+    }
 
     #[test]
     fn configured_queue_depth_applies_to_every_shard() {

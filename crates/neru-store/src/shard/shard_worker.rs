@@ -3,14 +3,23 @@ use crate::dispatch::ShardRequest;
 use crate::shard::shard_core::ShardCore;
 use crate::{StoreConfig, StoreError};
 use crossfire::{RecvTimeoutError, Rx, mpsc};
-use std::time::{Duration, Instant};
+use std::io;
+use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
-/// Caps each timed inbox wait while a deadline is scheduled.
-const MAX_DEADLINE_WAIT: Duration = Duration::from_secs(60);
-
-/// Creates a shard and runs it on the calling worker thread until the inbox closes.
-pub(crate) fn run_shard(inbox: Rx<mpsc::Array<ShardRequest>>, config: StoreConfig) {
-    run_shard_loop(inbox, ShardCore::with_config(config));
+/// Prepares a shard and starts its dedicated worker thread.
+pub(crate) fn spawn_shard(
+    index: usize,
+    inbox: Rx<mpsc::Array<ShardRequest>>,
+    config: StoreConfig,
+) -> io::Result<JoinHandle<()>> {
+    let mut shard = ShardCore::with_config(config);
+    shard
+        .try_reserve_entries(config.initial_entries_per_shard)
+        .map_err(io::Error::other)?;
+    thread::Builder::new()
+        .name(format!("neru-shard-{index}"))
+        .spawn(move || run_shard_loop(inbox, shard))
 }
 
 /// Handles queued commands and bounded expiration passes on the owning thread.
@@ -30,7 +39,7 @@ pub(super) fn run_shard_loop(inbox: Rx<mpsc::Array<ShardRequest>>, mut shard: Sh
             Some(deadline) => {
                 let wait = deadline
                     .saturating_sub(clock.elapsed())
-                    .min(MAX_DEADLINE_WAIT);
+                    .min(shard.maintenance_interval);
                 inbox.recv_timeout(wait)
             }
             None => inbox.recv().map_err(|_| RecvTimeoutError::Disconnected),
@@ -96,14 +105,14 @@ mod tests {
     use super::*;
     use bytes::Bytes;
     use crossfire::spsc;
-    use std::{thread, time::Duration};
+    use std::time::Duration;
 
     #[test]
     fn worker_returns_a_lease_that_outlives_the_thread() {
         let timeout = Duration::from_secs(2);
         let (sender, inbox) = mpsc::bounded_async_blocking(8);
         let sender = sender.into_blocking();
-        let worker = thread::spawn(move || run_shard(inbox, StoreConfig::default()));
+        let worker = spawn_shard(0, inbox, StoreConfig::default()).unwrap();
 
         let value = Bytes::from(vec![0, 255, 42]);
 
