@@ -2,6 +2,7 @@ mod expiration_index;
 mod shard_command;
 mod shard_core;
 mod shard_worker;
+mod budget;
 
 pub(in crate::shard) use expiration_index::ExpirationIndex;
 pub(crate) use shard_command::ShardCommand;
