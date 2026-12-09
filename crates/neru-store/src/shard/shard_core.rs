@@ -3,7 +3,6 @@ use crate::storage::Ttl;
 use crate::{Entry, ReadLease};
 use ahash::RandomState;
 use bytes::Bytes;
-use crossfire::waitgroup::Pointer;
 use std::collections::HashMap;
 use std::time::Duration;
 
