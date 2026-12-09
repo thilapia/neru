@@ -1,14 +1,41 @@
 use super::ShardCommand;
 use crate::StoreError;
 use crate::shard::shard_core::ShardCore;
-use crossfire::{Rx, mpsc};
-use std::time::Instant;
+use crossfire::{RecvTimeoutError, Rx, mpsc};
+use std::time::{Duration, Instant};
+
+const EXPIRATION_BATCH_LIMIT: usize = 64;
+const MAX_DEADLINE_WAIT: Duration = Duration::from_secs(60);
 
 pub(crate) fn run_shard(inbox: Rx<mpsc::Array<ShardCommand>>) {
     let mut shard = ShardCore::new();
     let clock = Instant::now();
 
-    while let Ok(command) = inbox.recv() {
+    loop {
+        let now = clock.elapsed();
+        if shard
+            .next_deadline()
+            .is_some_and(|deadline| deadline <= now)
+        {
+            shard.purge_expired(now, EXPIRATION_BATCH_LIMIT);
+        }
+
+        let received = match shard.next_deadline() {
+            Some(deadline) => {
+                let wait = deadline
+                    .saturating_sub(clock.elapsed())
+                    .min(MAX_DEADLINE_WAIT);
+                inbox.recv_timeout(wait)
+            }
+            None => inbox.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+
+        let command = match received {
+            Ok(command) => command,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+
         match command {
             ShardCommand::Set {
                 key,

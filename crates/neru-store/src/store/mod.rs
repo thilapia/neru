@@ -230,4 +230,40 @@ mod tests {
         assert!(matches!(result, Err(StoreError::InvalidTtl)));
         assert_eq!(store.get(key).await.unwrap().unwrap().as_ref(), b"original");
     }
+
+    #[tokio::test]
+    async fn idle_shard_releases_expired_backing() {
+        struct NotifyOnDrop(Option<tokio::sync::oneshot::Sender<()>>);
+
+        impl AsRef<[u8]> for NotifyOnDrop {
+            fn as_ref(&self) -> &[u8] {
+                b"temporary"
+            }
+        }
+
+        impl Drop for NotifyOnDrop {
+            fn drop(&mut self) {
+                if let Some(sender) = self.0.take() {
+                    let _ = sender.send(());
+                }
+            }
+        }
+
+        let store = Store::start(StoreConfig::default(), NonZeroUsize::MIN).unwrap();
+        let (released, notification) = tokio::sync::oneshot::channel();
+
+        store
+            .set_with_ttl(
+                Bytes::from_static(b"session"),
+                Bytes::from_owner(NotifyOnDrop(Some(released))),
+                Duration::from_millis(20),
+            )
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), notification)
+            .await
+            .expect("the idle worker should release the expired value")
+            .expect("the backing owner should send the notification");
+    }
 }

@@ -90,6 +90,7 @@ impl ShardCore {
         true
     }
 
+    /// Removes up to `limit` entries due at or before `now` and returns the count removed.
     pub(crate) fn purge_expired(&mut self, now: Duration, limit: usize) -> usize {
         let mut removed = 0;
 
@@ -104,6 +105,11 @@ impl ShardCore {
         }
 
         removed
+    }
+
+    /// Returns the earliest expiration deadline, or [None] if no expirations are scheduled.
+    pub(crate) fn next_deadline(&self) -> Option<Duration> {
+        self.expirations.next_deadline()
     }
 }
 
