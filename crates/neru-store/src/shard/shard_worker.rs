@@ -7,8 +7,9 @@ pub(crate) fn run_shard(inbox: Rx<mpsc::Array<ShardCommand>>) {
 
     while let Ok(command) = inbox.recv() {
         match command {
-            ShardCommand::Set { key, value } => {
+            ShardCommand::Set { key, value, reply } => {
                 shard.set(key, value);
+                let _ = reply.try_send(());
             }
             ShardCommand::Get { key, reply } => {
                 let result = shard.get(key.as_ref());
@@ -37,17 +38,24 @@ mod tests {
         let value = Bytes::from(vec![0, 255, 42]);
         let original_ptr = value.as_ptr();
 
+        let (applied, completion) = spsc::bounded_blocking_async(1);
         assert!(
             sender
                 .send_timeout(
                     ShardCommand::Set {
                         key: Bytes::from_static(b"k"),
                         value,
+                        reply: applied,
                     },
                     timeout,
                 )
                 .is_ok()
         );
+
+        completion
+            .into_blocking()
+            .recv_timeout(timeout)
+            .expect("shard should acknowledge SET");
 
         let (reply, response) = spsc::bounded_blocking_async(1);
         assert!(

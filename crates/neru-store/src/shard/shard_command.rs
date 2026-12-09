@@ -7,6 +7,7 @@ pub(crate) enum ShardCommand {
     Set {
         key: Bytes,
         value: Bytes,
+        reply: Tx<spsc::Array<()>>,
     },
     Get {
         key: Bytes,
