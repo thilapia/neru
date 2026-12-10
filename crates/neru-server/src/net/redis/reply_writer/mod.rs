@@ -3,7 +3,8 @@ use std::collections::VecDeque;
 use std::io::{self, IoSlice};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
-const MAX_IO_SLICES: usize = 16;
+// A pipeline of 16 bulk replies can send its headers, payloads, and terminators in one write.
+const MAX_IO_SLICES: usize = 48;
 const MAX_WRITE_BYTES: usize = 256 * 1024;
 
 /// Queues ordered replies and tracks progress through partial socket writes.
