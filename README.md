@@ -22,6 +22,9 @@ hits and 10% same-size SET overwrites. Redis ran with snapshots and AOF disabled
 Peak server RSS was **88 MiB for Neru** and **79 MiB for Redis** in this setup. With one client and no pipelining,
 throughput was close. The chart uses a benchmark build of Neru with jemalloc configured for four arenas.
 
+On Debian with glibc, the optimized server delivered **4.86× Redis's pipelined GET throughput** with the per-shard
+queue byte limit enabled. [Workload, allocation counts, and raw trials](benchmarks/reply-writer-admission/README.md)
+
 ## Try it
 
 From the repository root, with Rust 1.100.1 or newer:
