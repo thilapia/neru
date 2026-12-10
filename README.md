@@ -8,20 +8,22 @@ byte budget. The server adds RESP2 and Tokio on top.
 
 ## Alpha benchmark results
 
-With 32 clients issuing 16 requests per pipeline, Neru served **2.675 million GET hits/s**, or **4.86×** the
-throughput of Redis 8.10.4. Neru delivered **4.45×** Redis's throughput on a 90% GET / 10% SET mix and
-**6.76×** on 10,000 SET inserts into an empty store.
+With 32 clients at pipeline depth 16, Neru served **2.834 million 4 KiB GET hits/s**, or **4.71×** the
+throughput of Redis 8.10.4. The same client measured **4.33×** Redis's throughput on a 90% GET / 10% SET
+mix and **9.90×** on same-size SET overwrites.
 
-![Median ops/s for Neru and Redis respectively. Cold inserts reached 1.076M and 159k, GET hits reached 2.675M and 550k, and the mixed workload reached 2.517M and 565k.](.github/benchmark-throughput.svg)
+![Pipelined Neru throughput relative to Redis 8.10.4. GET hits 4.71×, mixed GET/SET 4.33×, SET overwrites 9.90×, cold inserts 6.43×, TTL on persistent keys 4.22×, and two-key DEL misses 1.55×.](.github/benchmark-throughput.svg)
 
-The chart shows medians from four trials using the same loopback RESP2 client, 10,000 keys and 4 KiB values.
-Both servers ran in a Debian glibc container. Neru used 64 shards, four jemalloc arenas and a 16 MiB queue
-byte limit per shard. Redis ran with snapshots and AOF disabled. With one client issuing one GET at a time,
-Neru reached 23.3k ops/s and Redis reached 20.7k ops/s. The trial ranges overlapped.
+The chart shows four-trial medians on TCP loopback in a Debian glibc container. The GET and SET workloads
+used 10,000 keys and 4 KiB values. Neru used 64 shards, four jemalloc arenas and a 16 MiB request queue byte
+limit per shard. Redis ran with snapshots and AOF disabled. With one client issuing one GET at a time,
+Neru reached **30.8k ops/s** and Redis **32.0k ops/s**. Their trial ranges overlapped.
 
-With the queue byte limit enabled, the store and reply-writer changes reduced whole-server heap allocations
-per GET from **3.44 to 0.042** and per 4 KiB SET overwrite from **5.52 to 2.03**.
-[Benchmark setup, allocation counts, and raw trials](benchmarks/reply-writer-admission/README.md)
+Compared with Neru at `a297469`, pipelined TTL on persistent keys rose from **536k to 4.99M ops/s**,
+and DEL on two missing keys rose from **381k to 1.78M commands/s**. In separate allocation runs, same-size
+4 KiB SET overwrites went from **2.033 to 0.084 heap allocations per command**. A newly connected idle
+client cost about one additional allocation.
+[Benchmark setup, allocation counts, and all ten workloads](benchmarks/server-profile/implementation/README.md) · [Earlier reply-batching results](benchmarks/reply-writer-admission/README.md)
 
 ## Try it
 
