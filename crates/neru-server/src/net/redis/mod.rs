@@ -92,7 +92,7 @@ impl RedisServer {
                 }
             };
             let store = Arc::clone(&self.store);
-            let shutdown = shutdown.clone();
+            let shutdown = shutdown.child_token();
             let config = self.connection;
             connections.spawn(async move {
                 if let Err(error) = connection_handler(socket, store, shutdown, config).await {
@@ -145,18 +145,25 @@ mod tests {
         let server = RedisServer::new(ServerConfig::default())?;
         let server_task = tokio::spawn(server.serve(listener, shutdown.clone()));
 
-        let mut client = TcpStream::connect(address).await?;
-        client.write_all(b"*1\r\n$4\r\nPING\r\n").await?;
+        let mut clients = [
+            TcpStream::connect(address).await?,
+            TcpStream::connect(address).await?,
+        ];
         let mut reply = [0; 7];
-        timeout(Duration::from_secs(3), client.read_exact(&mut reply)).await??;
-        assert_eq!(&reply, b"+PONG\r\n");
+        for client in &mut clients {
+            client.write_all(b"*1\r\n$4\r\nPING\r\n").await?;
+            timeout(Duration::from_secs(3), client.read_exact(&mut reply)).await??;
+            assert_eq!(&reply, b"+PONG\r\n");
+        }
 
         shutdown.cancel();
         timeout(Duration::from_secs(3), server_task).await???;
-        assert_eq!(
-            timeout(Duration::from_secs(3), client.read(&mut reply)).await??,
-            0
-        );
+        for client in &mut clients {
+            assert_eq!(
+                timeout(Duration::from_secs(3), client.read(&mut reply)).await??,
+                0
+            );
+        }
         assert!(TcpStream::connect(address).await.is_err());
         Ok(())
     }
