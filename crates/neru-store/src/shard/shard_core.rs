@@ -157,6 +157,19 @@ impl ShardCore {
         .is_ok()
     }
 
+    /// Reuses exclusive backing only if an ordinary replacement would fit without reclamation.
+    pub(crate) fn try_reuse_value(&mut self, key: &[u8], value: &[u8]) -> bool {
+        if self.clock.is_some() {
+            return false;
+        }
+        let (used, limit) = self.budget.usage();
+        value.len() as u64 <= limit - used
+            && self
+                .entries
+                .get_mut(key)
+                .is_some_and(|entry| entry.try_overwrite(value))
+    }
+
     /// Transfers an already compact value once admission has succeeded.
     pub(crate) fn set_prepared(
         &mut self,
@@ -939,6 +952,29 @@ mod tests {
         shard.set(b"n", b"v", None, deadline).unwrap();
         assert_eq!(shard.stats().expired_entries, 1);
         assert!(shard.get(b"n", deadline).is_some());
+    }
+
+    #[test]
+    fn reuse_defers_to_replacement_for_size_changes_expiry_and_budget_pressure() {
+        let mut shard = shard_with_limit(NonZeroU64::new(6).unwrap());
+        shard.set(b"k", b"aa", None, Duration::ZERO).unwrap();
+        assert!(!shard.try_reuse_value(b"k", b"zzz"));
+        shard.set(b"x", b"zz", None, Duration::ZERO).unwrap();
+        assert!(!shard.try_reuse_value(b"k", b"bb"));
+        assert!(shard.del(b"x", Duration::ZERO));
+        let ptr = shard.get(b"k", Duration::ZERO).unwrap().as_ref().as_ptr();
+        assert!(shard.try_reuse_value(b"k", b"bb"));
+        let held = shard.get(b"k", Duration::ZERO).unwrap();
+        assert_eq!(held.as_ref().as_ptr(), ptr);
+        assert!(!shard.try_reuse_value(b"k", b"dd"));
+        drop(held);
+        assert_eq!(shard.stats().charged_bytes, 3);
+        let deadline = Duration::from_secs(1);
+        shard
+            .set(b"k", b"cc", Some(deadline), Duration::ZERO)
+            .unwrap();
+        assert!(!shard.try_reuse_value(b"k", b"dd"));
+        assert_eq!(shard.ttl(b"k", deadline), Ttl::Missing);
     }
 
     #[test]

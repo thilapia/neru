@@ -191,6 +191,14 @@ impl Store {
         let permit = self.admit(shard, bytes).await?;
         if options == SetOptions::default() && bytes <= Self::INLINE_PAYLOAD_BYTES {
             if input.value().len() >= 1024 {
+                if let Some(mut core) = self.try_inline_write(shard)
+                    && core.try_reuse_value(input.key(), input.value())
+                {
+                    return Ok(SetOutcome {
+                        applied: true,
+                        previous: None,
+                    });
+                }
                 input = input.prepare();
             }
             if let Some(mut core) = self.try_inline_write(shard) {
@@ -218,28 +226,30 @@ impl Store {
 
     /// Returns a lease for a live value, or `None` if the key is missing or expired.
     pub async fn get(&self, key: Bytes) -> Result<Option<ReadLease>, StoreError> {
-        let shard = self.router.shard_index(key.as_ref());
-        let bytes = key.len() as u64;
-        let permit = self.admit(shard, bytes).await?;
-        if bytes <= Self::INLINE_PAYLOAD_BYTES
-            && let Ok(mut core) = self.shards[shard].try_lock()
-        {
-            return Ok(core.get(key.as_ref(), self.clock.elapsed()));
-        }
-        self.submit(shard, permit, |reply| ShardCommand::Get { key, reply })
-            .await
+        self.submit_inline_key(key, ShardCore::get, |key, reply| ShardCommand::Get {
+            key,
+            reply,
+        })
+        .await
     }
 
     /// Removes a key and returns whether it was live at the time of removal.
     pub async fn del(&self, key: Bytes) -> Result<bool, StoreError> {
-        self.submit_key(key, |key, reply| ShardCommand::Del { key, reply })
-            .await
+        self.submit_inline_key(key, ShardCore::del, |key, reply| ShardCommand::Del {
+            key,
+            reply,
+        })
+        .await
     }
 
     /// Returns the expiration status of a key when its shard handles the query.
     pub async fn ttl(&self, key: Bytes) -> Result<Ttl, StoreError> {
-        self.submit_key(key, |key, reply| ShardCommand::Ttl { key, reply })
-            .await
+        self.submit_inline_key(
+            key,
+            |core, key, now| core.ttl(key, now),
+            |key, reply| ShardCommand::Ttl { key, reply },
+        )
+        .await
     }
 
     /// Sets a live key's lifetime from the time the shard handles the command.
@@ -259,7 +269,9 @@ impl Store {
         ttl: Duration,
         condition: ExpireCondition,
     ) -> Result<bool, StoreError> {
-        self.submit_key(key, |key, reply| ShardCommand::Expire {
+        let shard = self.router.shard_index(&key);
+        let permit = self.admit(shard, key.len() as u64).await?;
+        self.submit(shard, permit, |reply| ShardCommand::Expire {
             key,
             ttl,
             condition,
@@ -296,14 +308,21 @@ impl Store {
         }
     }
 
-    /// Routes a queued command whose only payload is its key.
-    async fn submit_key<T: Send + 'static>(
+    /// Tries an admitted single-key operation once before transferring it to the worker.
+    async fn submit_inline_key<T: Send + 'static>(
         &self,
         key: Bytes,
+        inline: impl FnOnce(&mut ShardCore, &[u8], Duration) -> T,
         make_command: impl FnOnce(Bytes, Tx<spsc::Array<T>>) -> ShardCommand,
     ) -> Result<T, StoreError> {
         let shard = self.router.shard_index(&key);
-        let permit = self.admit(shard, key.len() as u64).await?;
+        let bytes = key.len() as u64;
+        let permit = self.admit(shard, bytes).await?;
+        if bytes <= Self::INLINE_PAYLOAD_BYTES
+            && let Ok(mut core) = self.shards[shard].try_lock()
+        {
+            return Ok(inline(&mut core, &key, self.clock.elapsed()));
+        }
         self.submit(shard, permit, |reply| make_command(key, reply))
             .await
     }
@@ -342,6 +361,57 @@ mod tests {
     use super::*;
     use std::num::NonZeroU64;
     use std::task::{Context, Poll, Waker};
+
+    #[tokio::test]
+    async fn plain_set_preserves_a_read_lease_on_same_size_overwrite() {
+        let store = Store::start_configured(StoreConfig::default()).unwrap();
+        let key = Bytes::from_static(b"key");
+        let first = Bytes::from_static(&[1; 4096]);
+        let second = Bytes::from_static(&[2; 4096]);
+        store.set(key.clone(), second.clone()).await.unwrap();
+        let held = store.get(key.clone()).await.unwrap().unwrap();
+        store.set(key.clone(), first.clone()).await.unwrap();
+        assert_eq!(held.as_ref(), second.as_ref());
+        assert_eq!(
+            store.get(key).await.unwrap().unwrap().as_ref(),
+            first.as_ref()
+        );
+    }
+
+    #[tokio::test]
+    async fn metadata_commands_respect_admission_and_queue_on_contention() {
+        let store = Store::start_configured(StoreConfig {
+            queued_request_bytes_per_shard: NonZeroU64::new(2),
+            ..StoreConfig::default()
+        })
+        .unwrap();
+        let key = Bytes::from_static(b"k");
+        store
+            .set(key.clone(), Bytes::from_static(b"v"))
+            .await
+            .unwrap();
+        let oversized = Bytes::from_static(b"abc");
+        assert!(matches!(
+            store.ttl(oversized.clone()).await,
+            Err(StoreError::RequestTooLarge)
+        ));
+        assert!(matches!(
+            store.del(oversized).await,
+            Err(StoreError::RequestTooLarge)
+        ));
+        let mut ttl = std::pin::pin!(store.ttl(key.clone()));
+        let mut del = std::pin::pin!(store.del(key.clone()));
+        {
+            let _locked = store.shards[store.router.shard_index(&key)].lock().unwrap();
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(ttl.as_mut().poll(&mut cx).is_pending());
+            assert!(del.as_mut().poll(&mut cx).is_pending());
+        }
+        assert_eq!(ttl.await.unwrap(), Ttl::Persistent);
+        assert!(del.await.unwrap());
+        assert_eq!(store.ttl(key.clone()).await.unwrap(), Ttl::Missing);
+        assert!(!store.del(key).await.unwrap());
+    }
 
     #[tokio::test]
     async fn contended_get_and_set_wait_for_the_shard() {

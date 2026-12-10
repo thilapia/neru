@@ -13,6 +13,10 @@ pub(crate) struct ChargedBacking {
 }
 
 impl ChargedBacking {
+    pub(super) fn overwrite(&mut self, value: &[u8]) {
+        self.buffer.copy_from_slice(value);
+    }
+
     pub(super) fn new(payload: &[u8], returned_bytes: Arc<AtomicU64>) -> Self {
         Self::from_box(Box::from(payload), returned_bytes)
     }

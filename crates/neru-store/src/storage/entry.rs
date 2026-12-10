@@ -47,6 +47,18 @@ impl Entry {
         Arc::strong_count(&self.value) > 1
     }
 
+    /// Leaves leased values and entries tracked by the expiration index on the replacement path.
+    pub(crate) fn try_overwrite(&mut self, value: &[u8]) -> bool {
+        if self.expires_at.is_some() || self.value_len() != value.len() {
+            return false;
+        }
+        if let Some(ValueBacking::Charged(backing)) = Arc::get_mut(&mut self.value) {
+            backing.overwrite(value);
+            return true;
+        }
+        false
+    }
+
     /// Copies a reserved payload into the backing shared directly with read leases.
     pub(crate) fn copy_charged(
         value: &[u8],
