@@ -28,16 +28,16 @@ authentication or TLS, and restarting it clears all keys.
 
 ## Alpha benchmarks
 
-Neru served **2.83 million 4 KiB GET hits/s**, **4.71×** the throughput of Redis 8.10.4. Same-size SET overwrites
-reached **2.70 million/s** (**9.90×** Redis) and averaged **0.084 heap allocations per command** in a separate
-instrumented run.
+On a single 32-vCPU EC2 `c8a.8xlarge` Spot instance, 64-shard Neru served **5.59 million 4 KiB GET hits/s**
+(**7.73×** Redis 8.10.4) and **5.29 million same-size SET overwrites/s** (**11.93×** Redis). The client and each
+server ran natively on the same Ubuntu host and communicated over TCP loopback (`127.0.0.1`).
 
-![Pipelined throughput relative to Redis 8.10.4. GET hits 4.71×, 90% GET and 10% SET 4.33×, SET overwrites 9.90×, cold inserts 6.43×, TTL on persistent keys 4.22×, and two-key DEL misses 1.55×.](.github/benchmark-throughput.svg)
+![64-shard Neru throughput relative to Redis 8.10.4 on native EC2 loopback. GET hits 7.73×, 90% GET and 10% SET 7.11×, SET overwrites 11.93×, cold inserts 5.34×, TTL on persistent keys 4.98×, and two-key DEL misses 1.16×.](.github/benchmark-throughput.svg)
 
-The chart shows four-trial medians with 32 clients at pipeline depth 16 over TCP loopback in a Debian glibc container.
-The GET and SET workloads used 10,000 keys and 4 KiB values. Neru used 64 shards and four jemalloc arenas. Redis ran
-with persistence disabled. With one client issuing one GET at a time, Neru reached 30.8k ops/s and Redis reached 32.0k
-ops/s, with overlapping trial ranges.
+The chart shows median throughput across four trials with 32 clients at pipeline depth 16. The GET and SET workloads
+used 10,000 keys and 4 KiB values. Neru used four jemalloc arenas and a 46.18 GiB total key/value budget. Redis ran
+with persistence disabled. With one client issuing one 4 KiB GET at a time, Neru reached 138.7k ops/s and Redis
+reached 136.4k ops/s.
 
 ## Supported commands
 
