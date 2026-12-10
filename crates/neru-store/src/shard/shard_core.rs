@@ -9,6 +9,8 @@ use crate::{
 use ahash::RandomState;
 use bytes::Bytes;
 use std::collections::{HashMap, TryReserveError};
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::{Duration, SystemTime};
 
 /// All the entries owned by a single shard.
@@ -128,7 +130,18 @@ impl ShardCore {
         expires_at: Option<Duration>,
         now: Duration,
     ) -> Result<(), StoreError> {
-        let result = self.try_set(key.as_ref(), value.as_ref(), expires_at, now);
+        let value = value.as_ref();
+        let result = self.try_set(
+            key.as_ref(),
+            value.len(),
+            expires_at,
+            Some(now),
+            |returned| Entry::copy_charged(value, returned, expires_at),
+        );
+        self.record_write_result(result)
+    }
+
+    fn record_write_result(&mut self, result: Result<(), StoreError>) -> Result<(), StoreError> {
         if matches!(result, Err(StoreError::MemoryLimitReached)) {
             self.rejected_writes = self.rejected_writes.saturating_add(1);
         }
@@ -136,22 +149,48 @@ impl ShardCore {
         result
     }
 
+    /// Writes a persistent value if its backing fits without reclamation.
+    pub(crate) fn try_set_inline(&mut self, key: &[u8], value: &[u8]) -> bool {
+        self.try_set(key, value.len(), None, None, |returned| {
+            Entry::copy_charged(value, returned, None)
+        })
+        .is_ok()
+    }
+
+    /// Transfers an already compact value once admission has succeeded.
+    pub(crate) fn set_prepared(
+        &mut self,
+        key: &[u8],
+        value: &mut Box<[u8]>,
+        reclaim_at: Option<Duration>,
+    ) -> Result<(), StoreError> {
+        let result = self.try_set(key, value.len(), None, reclaim_at, |returned| {
+            Entry::own_charged(std::mem::take(value), returned, None)
+        });
+        if reclaim_at.is_some() {
+            return self.record_write_result(result);
+        }
+        result
+    }
+
     /// Reserves backing and publishes the value and deadline on success.
     fn try_set(
         &mut self,
         key: &[u8],
-        value: &[u8],
+        value_len: usize,
         expires_at: Option<Duration>,
-        now: Duration,
+        reclaim_at: Option<Duration>,
+        build_entry: impl FnOnce(Arc<AtomicU64>) -> Entry,
     ) -> Result<(), StoreError> {
         let required = |is_insert| {
             let key_bytes = if is_insert { key.len() as u64 } else { 0 };
             key_bytes
-                .checked_add(value.len() as u64)
+                .checked_add(value_len as u64)
                 .ok_or(StoreError::MemoryLimitReached)
         };
         let mut existing = self.entries.get_key_value(key);
         if !self.budget.try_reserve(required(existing.is_none())?) {
+            let now = reclaim_at.ok_or(StoreError::MemoryLimitReached)?;
             self.purge_due(now);
 
             existing = self.entries.get_key_value(key);
@@ -164,12 +203,11 @@ impl ShardCore {
 
         let new_key = existing
             .is_none()
-            .then(|| ChargedBacking::copy_from_slice(key, self.budget.returned()));
+            .then(|| ChargedBacking::copy_key(key, self.budget.returned()));
         let stored_key = existing
             .map(|(key, _)| key)
             .or(new_key.as_ref())
             .expect("the write has a resident or freshly allocated key");
-        let value = ChargedBacking::copy_from_slice(value, self.budget.returned());
 
         if let Some(old_deadline) = existing.and_then(|(_, entry)| entry.deadline()) {
             self.expirations.remove(old_deadline, key);
@@ -179,7 +217,7 @@ impl ShardCore {
             self.expirations.insert(deadline, stored_key.clone());
         }
 
-        let mut replacement = Entry::with_deadline(value, expires_at);
+        let mut replacement = build_entry(self.budget.returned());
         if let Some(clock) = &mut self.clock {
             replacement.clock_slot = Some(match existing.and_then(|(_, entry)| entry.clock_slot) {
                 Some(slot) => {
@@ -884,15 +922,67 @@ mod tests {
     }
 
     #[test]
+    fn inline_set_defers_reclamation_without_changing_the_shard() {
+        let mut shard = shard_with_limit(NonZeroU64::new(2).unwrap());
+        let deadline = Duration::from_secs(1);
+        shard
+            .set(b"k", b"v", Some(deadline), Duration::ZERO)
+            .unwrap();
+
+        assert!(!shard.try_set_inline(b"n", b"v"));
+        let stats = shard.stats();
+        assert_eq!(stats.resident_entries, 1);
+        assert_eq!(stats.charged_bytes, 2);
+        assert_eq!(stats.rejected_writes, 0);
+        assert_eq!(shard.next_deadline(), Some(deadline));
+
+        shard.set(b"n", b"v", None, deadline).unwrap();
+        assert_eq!(shard.stats().expired_entries, 1);
+        assert!(shard.get(b"n", deadline).is_some());
+    }
+
+    #[test]
+    fn prepared_value_remains_owned_until_the_shard_admits_it() {
+        let mut shard = shard_with_limit(NonZeroU64::new(2).unwrap());
+        let deadline = Duration::from_secs(1);
+        shard
+            .set(b"k", b"v", Some(deadline), Duration::ZERO)
+            .unwrap();
+        let mut prepared = Box::<[u8]>::from([0xff]);
+        let original = prepared.as_ptr();
+
+        assert!(matches!(
+            shard.set_prepared(b"n", &mut prepared, None),
+            Err(StoreError::MemoryLimitReached)
+        ));
+        assert_eq!(prepared.as_ptr(), original);
+        assert_eq!(shard.stats().rejected_writes, 0);
+
+        shard
+            .set_prepared(b"n", &mut prepared, Some(deadline))
+            .unwrap();
+        assert!(prepared.is_empty());
+        let lease = shard.get(b"n", deadline).unwrap();
+        assert_eq!(lease.as_ref().as_ptr(), original);
+        assert_eq!(lease.as_ref(), &[0xff]);
+    }
+
+    #[test]
     fn idle_worker_releases_the_charged_key_and_value() {
         use crate::shard::{ShardCommand, shard_worker::run_shard_loop};
         use crossfire::{mpsc, spsc};
-        use std::{sync::atomic::Ordering, thread, time::Instant};
+        use std::{
+            sync::{Arc, Mutex, atomic::Ordering},
+            thread,
+            time::Instant,
+        };
 
         let shard = shard_with_limit(NonZeroU64::new(6).unwrap());
         let returned = shard.budget.returned();
         let (sender, inbox) = mpsc::bounded_blocking(1);
-        let worker = thread::spawn(move || run_shard_loop(inbox, shard));
+        let worker = thread::spawn(move || {
+            run_shard_loop(inbox, Arc::new(Mutex::new(shard)), Instant::now());
+        });
         let (reply, completion) = spsc::bounded_blocking(1);
         let timeout = Duration::from_secs(2);
 

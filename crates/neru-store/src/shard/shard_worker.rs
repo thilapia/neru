@@ -1,47 +1,62 @@
 use super::ShardCommand;
 use crate::dispatch::ShardRequest;
 use crate::shard::shard_core::ShardCore;
-use crate::{StoreConfig, StoreError};
+use crate::store::SetInput;
+use crate::{SetOutcome, StoreConfig, StoreError};
 use crossfire::{RecvTimeoutError, Rx, mpsc};
 use std::io;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Instant, SystemTime};
+
+pub(crate) struct ShardWorker {
+    pub(crate) core: Arc<Mutex<ShardCore>>,
+    pub(crate) thread: JoinHandle<()>,
+}
 
 /// Prepares a shard and starts its dedicated worker thread.
 pub(crate) fn spawn_shard(
     index: usize,
     inbox: Rx<mpsc::Array<ShardRequest>>,
     config: StoreConfig,
-) -> io::Result<JoinHandle<()>> {
+    clock: Instant,
+) -> io::Result<ShardWorker> {
     let mut shard = ShardCore::with_config(config);
     shard
         .try_reserve_entries(config.initial_entries_per_shard)
         .map_err(io::Error::other)?;
-    thread::Builder::new()
+    let core = Arc::new(Mutex::new(shard));
+    let worker_core = Arc::clone(&core);
+    let thread = thread::Builder::new()
         .name(format!("neru-shard-{index}"))
-        .spawn(move || run_shard_loop(inbox, shard))
+        .spawn(move || run_shard_loop(inbox, worker_core, clock))?;
+    Ok(ShardWorker { core, thread })
 }
 
-/// Handles queued commands and bounded expiration passes on the owning thread.
-pub(super) fn run_shard_loop(inbox: Rx<mpsc::Array<ShardRequest>>, mut shard: ShardCore) {
-    let clock = Instant::now();
-
+/// Handles queued commands and bounded expiration passes.
+pub(super) fn run_shard_loop(
+    inbox: Rx<mpsc::Array<ShardRequest>>,
+    core: Arc<Mutex<ShardCore>>,
+    clock: Instant,
+) {
     loop {
-        let now = clock.elapsed();
-        if shard
-            .next_deadline()
-            .is_some_and(|deadline| deadline <= now)
-        {
-            shard.purge_due(now);
-        }
-
-        let received = match shard.next_deadline() {
-            Some(deadline) => {
-                let wait = deadline
-                    .saturating_sub(clock.elapsed())
-                    .min(shard.maintenance_interval);
-                inbox.recv_timeout(wait)
+        let wait = {
+            let mut shard = core.lock().unwrap();
+            let now = clock.elapsed();
+            if shard
+                .next_deadline()
+                .is_some_and(|deadline| deadline <= now)
+            {
+                shard.purge_due(now);
             }
+            shard.next_deadline().map(|deadline| {
+                deadline
+                    .saturating_sub(clock.elapsed())
+                    .min(shard.maintenance_interval)
+            })
+        };
+        let received = match wait {
+            Some(wait) => inbox.recv_timeout(wait),
             None => inbox.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
 
@@ -51,31 +66,47 @@ pub(super) fn run_shard_loop(inbox: Rx<mpsc::Array<ShardRequest>>, mut shard: Sh
             Err(RecvTimeoutError::Disconnected) => break,
         };
 
+        let mut shard = core.lock().unwrap();
         match request.command {
             ShardCommand::Set {
                 input,
                 options,
                 reply,
             } => {
-                let result = shard.set_with_options(
-                    input.key(),
-                    input.value(),
-                    options,
-                    clock.elapsed(),
-                    SystemTime::now,
-                );
+                let result = match input {
+                    SetInput::Prepared { key, mut value } => {
+                        debug_assert_eq!(options, Default::default());
+                        shard
+                            .set_prepared(&key, &mut value, Some(clock.elapsed()))
+                            .map(|()| SetOutcome {
+                                applied: true,
+                                previous: None,
+                            })
+                    }
+                    input => shard.set_with_options(
+                        input.key(),
+                        input.value(),
+                        options,
+                        clock.elapsed(),
+                        SystemTime::now,
+                    ),
+                };
+                drop(shard);
                 let _ = reply.try_send(result);
             }
             ShardCommand::Get { key, reply } => {
                 let result = shard.get(key.as_ref(), clock.elapsed());
+                drop(shard);
                 let _ = reply.try_send(result);
             }
             ShardCommand::Del { key, reply } => {
                 let result = shard.del(key.as_ref(), clock.elapsed());
+                drop(shard);
                 let _ = reply.try_send(result);
             }
             ShardCommand::Ttl { key, reply } => {
                 let result = shard.ttl(key.as_ref(), clock.elapsed());
+                drop(shard);
                 let _ = reply.try_send(result);
             }
             ShardCommand::Expire {
@@ -90,10 +121,13 @@ pub(super) fn run_shard_loop(inbox: Rx<mpsc::Array<ShardRequest>>, mut shard: Sh
                     .ok_or(StoreError::InvalidTtl)
                     .map(|deadline| shard.expire_at(key.as_ref(), now, deadline, condition));
 
+                drop(shard);
                 let _ = reply.try_send(result);
             }
             ShardCommand::Stats { reply } => {
-                let _ = reply.try_send(shard.stats());
+                let result = shard.stats();
+                drop(shard);
+                let _ = reply.try_send(result);
             }
         }
     }
@@ -103,7 +137,6 @@ pub(super) fn run_shard_loop(inbox: Rx<mpsc::Array<ShardRequest>>, mut shard: Sh
 mod tests {
     use super::*;
     use crate::SetOptions;
-    use crate::store::SetInput;
     use bytes::Bytes;
     use crossfire::spsc;
     use std::time::Duration;
@@ -113,7 +146,7 @@ mod tests {
         let timeout = Duration::from_secs(2);
         let (sender, inbox) = mpsc::bounded_async_blocking(8);
         let sender = sender.into_blocking();
-        let worker = spawn_shard(0, inbox, StoreConfig::default()).unwrap();
+        let worker = spawn_shard(0, inbox, StoreConfig::default(), Instant::now()).unwrap();
 
         let value = Bytes::from(vec![0, 255, 42]);
 
@@ -162,7 +195,7 @@ mod tests {
             .unwrap();
 
         drop(sender);
-        worker.join().unwrap();
+        worker.thread.join().unwrap();
 
         assert_eq!(lease.as_ref(), &[0, 255, 42]);
     }

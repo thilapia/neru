@@ -53,6 +53,9 @@ impl ShardBudget {
 
     /// Drains credits published by backing allocations after they were freed.
     fn collect_returns(&mut self) {
+        if self.returned.load(Ordering::Relaxed) == 0 {
+            return;
+        }
         let returned = self.returned.swap(0, Ordering::Relaxed);
         self.charged = self
             .charged
@@ -64,14 +67,14 @@ impl ShardBudget {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Entry, storage::ChargedBacking};
+    use crate::Entry;
 
     #[test]
     fn reserved_bytes_are_reusable_only_after_the_final_lease_drops() {
         let mut budget = ShardBudget::new(NonZeroU64::new(5).unwrap());
 
         assert!(budget.try_reserve(5));
-        let entry = Entry::new(ChargedBacking::copy_from_slice(b"hello", budget.returned()));
+        let entry = Entry::copy_charged(b"hello", budget.returned(), None);
         let lease = entry.lease();
         drop(entry);
 

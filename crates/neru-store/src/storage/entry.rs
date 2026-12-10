@@ -1,13 +1,14 @@
-use super::ReadLease;
+use super::{ChargedBacking, ReadLease};
 use crate::storage::Ttl;
 use bytes::Bytes;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 /// The value currently stored for a key.
 pub struct Entry {
     /// Immutable value handle shared with read leases.
-    value: Arc<Bytes>,
+    value: Arc<ValueBacking>,
 
     /// Deadline on the owning shard's elapsed clock, or no expiration.
     expires_at: Option<Duration>,
@@ -16,10 +17,24 @@ pub struct Entry {
     pub(crate) clock_slot: Option<usize>,
 }
 
+pub(super) enum ValueBacking {
+    External(Bytes),
+    Charged(ChargedBacking),
+}
+
+impl AsRef<[u8]> for ValueBacking {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::External(value) => value.as_ref(),
+            Self::Charged(value) => value.as_ref(),
+        }
+    }
+}
+
 impl Entry {
     /// Takes the ownership of the value without copying, cloning, or moving the underlying buffer.
     pub fn new(value: Bytes) -> Self {
-        Self::with_deadline(value, None)
+        Self::with_deadline(ValueBacking::External(value), None)
     }
 
     /// Acquire a read-only owned view for the value.
@@ -32,9 +47,29 @@ impl Entry {
         Arc::strong_count(&self.value) > 1
     }
 
-    /// Takes the ownership of the value without copying, cloning, or moving the underlying buffer
-    /// and sets a deadline (TTL).
-    pub(crate) fn with_deadline(value: Bytes, expires_at: Option<Duration>) -> Self {
+    /// Copies a reserved payload into the backing shared directly with read leases.
+    pub(crate) fn copy_charged(
+        value: &[u8],
+        returned_bytes: Arc<AtomicU64>,
+        expires_at: Option<Duration>,
+    ) -> Self {
+        Self::own_charged(Box::from(value), returned_bytes, expires_at)
+    }
+
+    pub(crate) fn own_charged(
+        value: Box<[u8]>,
+        returned_bytes: Arc<AtomicU64>,
+        expires_at: Option<Duration>,
+    ) -> Self {
+        let value = if value.is_empty() {
+            ValueBacking::External(Bytes::new())
+        } else {
+            ValueBacking::Charged(ChargedBacking::from_box(value, returned_bytes))
+        };
+        Self::with_deadline(value, expires_at)
+    }
+
+    fn with_deadline(value: ValueBacking, expires_at: Option<Duration>) -> Self {
         Self {
             value: Arc::new(value),
             expires_at,
@@ -44,7 +79,7 @@ impl Entry {
 
     /// Returns the size of the immutable value payload.
     pub(crate) fn value_len(&self) -> usize {
-        self.value.len()
+        self.value.as_ref().as_ref().len()
     }
 
     /// Validate if an entry is alive at a certain moment in time.

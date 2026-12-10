@@ -17,7 +17,7 @@ pub use set_outcome::SetOutcome;
 pub use shard_stats::ShardStats;
 
 use crate::dispatch::{RequestBudget, ShardRequest, ShardRouter};
-use crate::shard::{ShardCommand, spawn_shard};
+use crate::shard::{ShardCommand, ShardCore, spawn_shard};
 use crate::storage::Ttl;
 use crate::{ReadLease, StoreConfig};
 use bytes::Bytes;
@@ -25,14 +25,14 @@ use crossfire::{MAsyncTx, Tx, mpsc, spsc};
 use std::io;
 use std::num::NonZeroUsize;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-/// Shared handle to an in-memory store with one dedicated worker thread per shard.
+/// Shared handle to an in-memory store with one worker thread per shard.
 ///
-/// Commands await inbox capacity and a reply. Dropping the final shared handle closes the inboxes
-/// and waits for the workers to finish.
+/// Small operations can use an uncontended shard directly. Workers handle queued operations and
+/// expiration maintenance. Dropping the final handle closes the inboxes and joins the workers.
 pub struct Store {
     /// Selects the shard inbox for each binary key.
     router: ShardRouter,
@@ -43,11 +43,31 @@ pub struct Store {
     /// Optional byte admission budgets indexed by shard.
     request_budgets: Option<Vec<Arc<RequestBudget>>>,
 
+    /// Shard state shared with the workers for uncontended operations.
+    shards: Vec<Arc<Mutex<ShardCore>>>,
+
+    /// Common epoch used by both inline commands and expiration maintenance.
+    clock: Instant,
+
     /// Worker handles joined when the store shuts down.
     workers: Vec<JoinHandle<()>>,
 }
 
 impl Store {
+    /// Limits hashing and copying on the caller's task.
+    const INLINE_PAYLOAD_BYTES: u64 = 16 * 1024;
+
+    /// Gives a short, concurrent write a chance to finish before paying for a worker handoff.
+    fn try_inline_write(&self, shard: usize) -> Option<MutexGuard<'_, ShardCore>> {
+        for _ in 0..32 {
+            if let Ok(core) = self.shards[shard].try_lock() {
+                return Some(core);
+            }
+            std::hint::spin_loop();
+        }
+        None
+    }
+
     /// Starts the configured shards with up to `queue_depth` buffered commands per inbox.
     ///
     /// # Errors
@@ -74,15 +94,18 @@ impl Store {
                     .collect()
             }),
             workers: Vec::with_capacity(shard_count.get()),
+            shards: Vec::with_capacity(shard_count.get()),
+            clock: Instant::now(),
         };
 
         for index in 0..shard_count.get() {
             let (sender, receiver) = mpsc::bounded_async_blocking(config.queue_depth.get());
 
-            let worker = spawn_shard(index, receiver, config)?;
+            let worker = spawn_shard(index, receiver, config, store.clock)?;
 
             store.inboxes.push(sender);
-            store.workers.push(worker);
+            store.shards.push(worker.core);
+            store.workers.push(worker.thread);
         }
 
         Ok(Arc::new(store))
@@ -159,10 +182,32 @@ impl Store {
     /// Routes a SET using the key borrowed from its input buffers.
     async fn submit_set(
         &self,
-        input: SetInput,
+        mut input: SetInput,
         options: SetOptions,
     ) -> Result<SetOutcome, StoreError> {
         let shard = self.router.shard_index(input.key());
+        if self.request_budgets.is_none()
+            && options == SetOptions::default()
+            && input.payload_bytes() <= Self::INLINE_PAYLOAD_BYTES
+        {
+            if input.value().len() >= 1024 {
+                input = input.prepare();
+            }
+            if let Some(mut core) = self.try_inline_write(shard) {
+                let applied = match &mut input {
+                    SetInput::Prepared { key, value } => {
+                        core.set_prepared(key, value, None).is_ok()
+                    }
+                    input => core.try_set_inline(input.key(), input.value()),
+                };
+                if applied {
+                    return Ok(SetOutcome {
+                        applied: true,
+                        previous: None,
+                    });
+                }
+            }
+        }
         self.submit(shard, |reply| ShardCommand::Set {
             input,
             options,
@@ -174,6 +219,12 @@ impl Store {
     /// Returns a lease for a live value, or `None` if the key is missing or expired.
     pub async fn get(&self, key: Bytes) -> Result<Option<ReadLease>, StoreError> {
         let shard = self.router.shard_index(key.as_ref());
+        if self.request_budgets.is_none()
+            && key.len() as u64 <= Self::INLINE_PAYLOAD_BYTES
+            && let Ok(mut core) = self.shards[shard].try_lock()
+        {
+            return Ok(core.get(key.as_ref(), self.clock.elapsed()));
+        }
         self.submit(shard, |reply| ShardCommand::Get { key, reply })
             .await
     }
@@ -278,6 +329,30 @@ impl Drop for Store {
 mod tests {
     use super::*;
     use std::num::NonZeroU64;
+    use std::task::{Context, Poll, Waker};
+
+    #[tokio::test]
+    async fn contended_get_and_set_wait_for_the_shard() {
+        let store = Store::start_configured(StoreConfig::default()).unwrap();
+        let key = Bytes::from_static(b"k");
+        let shard = store.router.shard_index(&key);
+        let value = Bytes::from_static(&[0xff; 4096]);
+        let mut set = std::pin::pin!(store.set(key.clone(), value.clone()));
+        {
+            let _locked = store.shards[shard].lock().unwrap();
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(matches!(set.as_mut().poll(&mut cx), Poll::Pending));
+        }
+        set.await.unwrap();
+
+        let mut get = std::pin::pin!(store.get(key));
+        {
+            let _locked = store.shards[shard].lock().unwrap();
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(matches!(get.as_mut().poll(&mut cx), Poll::Pending));
+        }
+        assert_eq!(get.await.unwrap().unwrap().as_ref(), value.as_ref());
+    }
 
     #[tokio::test]
     async fn set_from_frame_checks_ranges_and_accounts_for_request_and_storage_separately() {
