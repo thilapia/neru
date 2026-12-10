@@ -8,22 +8,20 @@ byte budget. The server adds RESP2 and Tokio on top.
 
 ## Alpha benchmark results
 
-**Neru is still in alpha, and it already outpaced Redis in our concurrent pipelining tests.** With 32 clients and
-4 KiB values, Neru with jemalloc delivered **4.7× the cold insert throughput**, **3.4× the GET hit throughput**,
-and **3.1× the mixed-workload throughput** of Redis 8.10.4.
+With 32 clients issuing 16 requests per pipeline, Neru served **2.675 million GET hits/s**, or **4.86×** the
+throughput of Redis 8.10.4. Neru delivered **4.45×** Redis's throughput on a 90% GET / 10% SET mix and
+**6.76×** on 10,000 SET inserts into an empty store.
 
-![Pipelined throughput for Neru and Redis. Neru reached 667k inserts, 1.79M GET hits, and 1.71M mixed operations per second. Redis reached 143k, 523k, and 544k respectively.](.github/benchmark-throughput.svg)
+![Median ops/s for Neru and Redis respectively. Cold inserts reached 1.076M and 159k, GET hits reached 2.675M and 550k, and the mixed workload reached 2.517M and 565k.](.github/benchmark-throughput.svg)
 
-Both servers ran in x86_64 Alpine containers on the same Ryzen 9 7950X3D PC with the same RESP2 client over TCP
-loopback. Each trial used 10,000 keys and a pipeline depth of 16. The chart shows the median of three trials.
-Inserts started with an empty store, GET hits ran for one second, and the two-second mixed workload used 90% GET
-hits and 10% same-size SET overwrites. Redis ran with snapshots and AOF disabled.
+The chart shows medians from four trials using the same loopback RESP2 client, 10,000 keys and 4 KiB values.
+Both servers ran in a Debian glibc container. Neru used 64 shards, four jemalloc arenas and a 16 MiB queue
+byte limit per shard. Redis ran with snapshots and AOF disabled. With one client issuing one GET at a time,
+Neru reached 23.3k ops/s and Redis reached 20.7k ops/s. The trial ranges overlapped.
 
-Peak server RSS was **88 MiB for Neru** and **79 MiB for Redis** in this setup. With one client and no pipelining,
-throughput was close. The chart uses a benchmark build of Neru with jemalloc configured for four arenas.
-
-On Debian with glibc, the optimized server delivered **4.86× Redis's pipelined GET throughput** with the per-shard
-queue byte limit enabled. [Workload, allocation counts, and raw trials](benchmarks/reply-writer-admission/README.md)
+With the queue byte limit enabled, the store and reply-writer changes reduced whole-server heap allocations
+per GET from **3.44 to 0.042** and per 4 KiB SET overwrite from **5.52 to 2.03**.
+[Benchmark setup, allocation counts, and raw trials](benchmarks/reply-writer-admission/README.md)
 
 ## Try it
 

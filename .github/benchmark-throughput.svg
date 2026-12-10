@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 940 430" width="940" height="430" role="img" aria-labelledby="title description">
   <title id="title">Neru vs. Redis pipelined throughput</title>
-  <desc id="description">With 32 clients, pipeline depth 16, and 4 KiB values, Neru with four jemalloc arenas reached 667 thousand inserts, 1.79 million GET hits, and 1.71 million mixed operations per second. Redis reached 143 thousand, 523 thousand, and 544 thousand respectively.</desc>
+  <desc id="description">Median throughput across four trials on Debian with glibc, 32 clients, pipeline depth 16, and 4 KiB values. Neru reached 1.076 million cold SET inserts, 2.675 million GET hits, and 2.517 million mixed operations per second. Redis 8.10.4 reached 159 thousand, 550 thousand, and 565 thousand respectively.</desc>
   <defs>
     <linearGradient id="background" x1="0" x2="1" y1="0" y2="1" gradientUnits="objectBoundingBox">
       <stop stop-color="#11182c"/><stop offset="1" stop-color="#1b1532"/>
@@ -18,8 +18,8 @@
   </defs>
   <rect x="1" y="1" width="938" height="428" rx="24" fill="url(#background)" stroke="#3c4767"/>
   <text x="34" y="56" font-size="36" font-weight="750">Neru vs. Redis</text>
-  <text x="906" y="53" class="muted" text-anchor="end">32 clients · depth 16 · 4 KiB</text>
-  <text x="34" y="85" class="muted">Pipelined RESP2 throughput · operations per second</text>
+  <text x="906" y="53" class="muted" text-anchor="end">Debian glibc · 32 clients · depth 16 · 4 KiB</text>
+  <text x="34" y="85" class="muted">Pipelined RESP2 throughput · median of four trials · operations per second</text>
   <g font-size="15" font-weight="600">
     <rect x="34" y="107" width="14" height="14" rx="4" fill="url(#neru)"/>
     <text x="56" y="119">Neru · jemalloc, 4 arenas</text>
@@ -30,37 +30,35 @@
   <g text-anchor="middle" class="muted">
     <path d="M211 143V377" stroke="#667391"/>
     <text x="211" y="399">0</text>
-    <path d="M351 143V377" stroke="#313c58"/>
-    <text x="351" y="399">0.5M</text>
-    <path d="M491 143V377" stroke="#313c58"/>
-    <text x="491" y="399">1M</text>
-    <path d="M631 143V377" stroke="#313c58"/>
-    <text x="631" y="399">1.5M</text>
-    <path d="M771 143V377" stroke="#313c58"/>
-    <text x="771" y="399">2M</text>
+    <path d="M391 143V377" stroke="#313c58"/>
+    <text x="391" y="399">1M</text>
+    <path d="M571 143V377" stroke="#313c58"/>
+    <text x="571" y="399">2M</text>
+    <path d="M751 143V377" stroke="#313c58"/>
+    <text x="751" y="399">3M</text>
   </g>
   <g>
     <text x="34" y="181" class="label">Cold SET inserts</text>
-    <rect x="211" y="156" width="186.84" height="23" rx="5" fill="url(#neru)"/>
-    <rect x="211" y="185" width="39.92" height="18" rx="4" fill="#f99799"/>
-    <text x="406.84" y="172" class="value">667k</text>
-    <text x="259.92" y="199" class="value">143k</text>
-    <text x="852" y="183" class="gain">4.7×</text>
+    <rect x="211" y="156" width="193.70" height="23" rx="5" fill="url(#neru)"/>
+    <rect x="211" y="185" width="28.64" height="18" rx="4" fill="#f99799"/>
+    <text x="413.70" y="172" class="value">1.076M</text>
+    <text x="248.64" y="199" class="value">159k</text>
+    <text x="852" y="183" class="gain">6.76×</text>
   </g>
   <g>
     <text x="34" y="262" class="label">GET hits</text>
-    <rect x="211" y="237" width="501.57" height="23" rx="5" fill="url(#neru)"/>
-    <rect x="211" y="266" width="146.47" height="18" rx="4" fill="#f99799"/>
-    <text x="721.57" y="253" class="value">1.79M</text>
-    <text x="366.47" y="280" class="value">523k</text>
-    <text x="852" y="264" class="gain">3.4×</text>
+    <rect x="211" y="237" width="481.46" height="23" rx="5" fill="url(#neru)"/>
+    <rect x="211" y="266" width="99.02" height="18" rx="4" fill="#f99799"/>
+    <text x="701.46" y="253" class="value">2.675M</text>
+    <text x="319.02" y="280" class="value">550k</text>
+    <text x="852" y="264" class="gain">4.86×</text>
   </g>
   <g>
     <text x="34" y="343" class="label">90% GET / 10% SET</text>
-    <rect x="211" y="318" width="477.82" height="23" rx="5" fill="url(#neru)"/>
-    <rect x="211" y="347" width="152.43" height="18" rx="4" fill="#f99799"/>
-    <text x="697.82" y="334" class="value">1.71M</text>
-    <text x="372.43" y="361" class="value">544k</text>
-    <text x="852" y="345" class="gain">3.1×</text>
+    <rect x="211" y="318" width="453.02" height="23" rx="5" fill="url(#neru)"/>
+    <rect x="211" y="347" width="101.76" height="18" rx="4" fill="#f99799"/>
+    <text x="673.02" y="334" class="value">2.517M</text>
+    <text x="321.76" y="361" class="value">565k</text>
+    <text x="852" y="345" class="gain">4.45×</text>
   </g>
 </svg>
