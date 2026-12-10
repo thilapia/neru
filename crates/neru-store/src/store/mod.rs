@@ -16,7 +16,7 @@ pub use set_options::SetOptions;
 pub use set_outcome::SetOutcome;
 pub use shard_stats::ShardStats;
 
-use crate::dispatch::{RequestBudget, ShardRequest, ShardRouter};
+use crate::dispatch::{RequestBudget, RequestPermit, ShardRequest, ShardRouter};
 use crate::shard::{ShardCommand, ShardCore, spawn_shard};
 use crate::storage::Ttl;
 use crate::{ReadLease, StoreConfig};
@@ -186,10 +186,10 @@ impl Store {
         options: SetOptions,
     ) -> Result<SetOutcome, StoreError> {
         let shard = self.router.shard_index(input.key());
-        if self.request_budgets.is_none()
-            && options == SetOptions::default()
-            && input.payload_bytes() <= Self::INLINE_PAYLOAD_BYTES
-        {
+        // Frame-backed SETs are admitted at their original size, before compaction.
+        let bytes = input.payload_bytes();
+        let permit = self.admit(shard, bytes).await?;
+        if options == SetOptions::default() && bytes <= Self::INLINE_PAYLOAD_BYTES {
             if input.value().len() >= 1024 {
                 input = input.prepare();
             }
@@ -208,7 +208,7 @@ impl Store {
                 }
             }
         }
-        self.submit(shard, |reply| ShardCommand::Set {
+        self.submit(shard, permit, |reply| ShardCommand::Set {
             input,
             options,
             reply,
@@ -219,27 +219,26 @@ impl Store {
     /// Returns a lease for a live value, or `None` if the key is missing or expired.
     pub async fn get(&self, key: Bytes) -> Result<Option<ReadLease>, StoreError> {
         let shard = self.router.shard_index(key.as_ref());
-        if self.request_budgets.is_none()
-            && key.len() as u64 <= Self::INLINE_PAYLOAD_BYTES
+        let bytes = key.len() as u64;
+        let permit = self.admit(shard, bytes).await?;
+        if bytes <= Self::INLINE_PAYLOAD_BYTES
             && let Ok(mut core) = self.shards[shard].try_lock()
         {
             return Ok(core.get(key.as_ref(), self.clock.elapsed()));
         }
-        self.submit(shard, |reply| ShardCommand::Get { key, reply })
+        self.submit(shard, permit, |reply| ShardCommand::Get { key, reply })
             .await
     }
 
     /// Removes a key and returns whether it was live at the time of removal.
     pub async fn del(&self, key: Bytes) -> Result<bool, StoreError> {
-        let shard = self.router.shard_index(key.as_ref());
-        self.submit(shard, |reply| ShardCommand::Del { key, reply })
+        self.submit_key(key, |key, reply| ShardCommand::Del { key, reply })
             .await
     }
 
     /// Returns the expiration status of a key when its shard handles the query.
     pub async fn ttl(&self, key: Bytes) -> Result<Ttl, StoreError> {
-        let shard = self.router.shard_index(key.as_ref());
-        self.submit(shard, |reply| ShardCommand::Ttl { key, reply })
+        self.submit_key(key, |key, reply| ShardCommand::Ttl { key, reply })
             .await
     }
 
@@ -260,8 +259,7 @@ impl Store {
         ttl: Duration,
         condition: ExpireCondition,
     ) -> Result<bool, StoreError> {
-        let shard = self.router.shard_index(key.as_ref());
-        self.submit(shard, |reply| ShardCommand::Expire {
+        self.submit_key(key, |key, reply| ShardCommand::Expire {
             key,
             ttl,
             condition,
@@ -278,7 +276,7 @@ impl Store {
 
         for shard in 0..self.inboxes.len() {
             let mut snapshot = self
-                .submit(shard, |reply| ShardCommand::Stats { reply })
+                .submit(shard, None, |reply| ShardCommand::Stats { reply })
                 .await?;
             snapshot.queued_request_bytes = self
                 .request_budgets
@@ -290,21 +288,35 @@ impl Store {
         Ok(snapshots)
     }
 
-    /// Sends one command to a shard and awaits its result on a one-slot reply channel.
+    /// Reserves the original payload until inline execution or queued processing finishes.
+    async fn admit(&self, shard: usize, bytes: u64) -> Result<Option<RequestPermit>, StoreError> {
+        match &self.request_budgets {
+            Some(budgets) if bytes != 0 => Ok(Some(budgets[shard].acquire(bytes).await?)),
+            _ => Ok(None),
+        }
+    }
+
+    /// Routes a queued command whose only payload is its key.
+    async fn submit_key<T: Send + 'static>(
+        &self,
+        key: Bytes,
+        make_command: impl FnOnce(Bytes, Tx<spsc::Array<T>>) -> ShardCommand,
+    ) -> Result<T, StoreError> {
+        let shard = self.router.shard_index(&key);
+        let permit = self.admit(shard, key.len() as u64).await?;
+        self.submit(shard, permit, |reply| make_command(key, reply))
+            .await
+    }
+
+    /// Transfers an admitted request to the worker and awaits its reply.
     async fn submit<T: Send + 'static>(
         &self,
         shard: usize,
+        permit: Option<RequestPermit>,
         make_command: impl FnOnce(Tx<spsc::Array<T>>) -> ShardCommand,
     ) -> Result<T, StoreError> {
         let (reply, completion) = spsc::bounded_blocking_async(1);
         let command = make_command(reply);
-        let permit = if let Some(budgets) = &self.request_budgets
-            && command.payload_bytes() != 0
-        {
-            Some(budgets[shard].acquire(command.payload_bytes()).await?)
-        } else {
-            None
-        };
 
         self.inboxes[shard]
             .send(ShardRequest::new(command, permit))
@@ -352,6 +364,64 @@ mod tests {
             assert!(matches!(get.as_mut().poll(&mut cx), Poll::Pending));
         }
         assert_eq!(get.await.unwrap().unwrap().as_ref(), value.as_ref());
+    }
+
+    #[tokio::test]
+    async fn budgeted_get_waits_for_capacity_even_when_the_shard_is_idle() {
+        let store = Store::start_configured(StoreConfig {
+            queued_request_bytes_per_shard: NonZeroU64::new(1),
+            ..StoreConfig::default()
+        })
+        .unwrap();
+        let budget = &store.request_budgets.as_ref().unwrap()[0];
+        let held = budget.acquire(1).await.unwrap();
+        assert!(matches!(
+            store.get(Bytes::from_static(b"ab")).await,
+            Err(StoreError::RequestTooLarge)
+        ));
+        let key = Bytes::from_static(b"k");
+        let mut waiting = Box::pin(store.get(key.clone()));
+        assert!(
+            waiting
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        drop(waiting);
+        assert_eq!(budget.used(), 1);
+        drop(held);
+        assert!(store.get(key).await.unwrap().is_none());
+        assert_eq!(
+            store.stats().await.unwrap()[0].queued_request_bytes,
+            Some(0)
+        );
+    }
+
+    #[tokio::test]
+    async fn contended_prepared_set_keeps_the_original_frame_permit_after_cancellation() {
+        let frame = Bytes::from(vec![b'x'; 2048]);
+        let store = Store::start_configured(StoreConfig {
+            queued_request_bytes_per_shard: NonZeroU64::new(frame.len() as u64),
+            ..StoreConfig::default()
+        })
+        .unwrap();
+        let mut set = Box::pin(store.set_from_frame(frame, 0..1, 8..1032, SetOptions::default()));
+        {
+            let _locked = store.shards[0].lock().unwrap();
+            assert!(
+                set.as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            drop(set);
+            assert_eq!(store.request_budgets.as_ref().unwrap()[0].used(), 2048);
+        }
+        // The stats request follows the abandoned SET in the worker's FIFO.
+        let stats = store.stats().await.unwrap()[0];
+        assert_eq!(stats.queued_request_bytes, Some(0));
+        assert_eq!(stats.charged_bytes, 1025);
+        let value = store.get(Bytes::from_static(b"x")).await.unwrap().unwrap();
+        assert_eq!(value.as_ref(), &[b'x'; 1024]);
     }
 
     #[tokio::test]
