@@ -28,16 +28,18 @@ authentication or TLS, and restarting it clears all keys.
 
 ## Alpha benchmarks
 
-On a single 32-vCPU EC2 `c8a.8xlarge` Spot instance, 64-shard Neru served **5.59 million 4 KiB GET hits/s**
-(**7.73×** Redis 8.10.4) and **5.29 million same-size SET overwrites/s** (**11.93×** Redis). The client and each
-server ran natively on the same Ubuntu host and communicated over TCP loopback (`127.0.0.1`).
+With **256 shards**, Neru served **6.24 million 4 KiB GET hits/s** and **5.47 million 4 KiB SET overwrites/s**.
+A mix of 90% GET hits and 10% overwrites reached **6.34 million ops/s**. Neru and its client ran natively on
+the same 32-vCPU EC2 `c8a.8xlarge` Spot instance over TCP loopback (`127.0.0.1`).
 
-![64-shard Neru throughput relative to Redis 8.10.4 on native EC2 loopback. GET hits 7.73×, 90% GET and 10% SET 7.11×, SET overwrites 11.93×, cold inserts 5.34×, TTL on persistent keys 4.98×, and two-key DEL misses 1.16×.](.github/benchmark-throughput.svg)
+![256-shard Neru throughput relative to an earlier Redis 8.10.4 native EC2 loopback run. For 4 KiB values, GET hits reached 8.63×, 90% GET and 10% SET reached 8.01×, SET overwrites reached 12.34×, and cold SET inserts reached 5.02×. For 32-byte values, GET hits reached 5.19×.](.github/benchmark-throughput.svg)
 
-The chart shows median throughput across four trials with 32 clients at pipeline depth 16. The GET and SET workloads
-used 10,000 keys and 4 KiB values. Neru used four jemalloc arenas and a 46.18 GiB total key/value budget. Redis ran
-with persistence disabled. With one client issuing one 4 KiB GET at a time, Neru reached 138.7k ops/s and Redis
-reached 136.4k ops/s.
+The chart compares Neru's three-trial medians with four-trial medians from an earlier Redis 8.10.4 loopback run
+on the same instance type. Both runs used 32 client connections at pipeline depth 16 and 10,000 keys. Neru used
+four jemalloc arenas and a 46.18 GiB total key/value budget. Redis ran with persistence disabled.
+
+For 4 KiB GET hits, 256 shards delivered **13.4% more throughput** than the 64-shard control in the same sweep.
+Median pipeline p99 fell from 380 to 305 µs, while median peak server memory (RSS) rose from 60.8 to 78.6 MiB.
 
 ## Supported commands
 
