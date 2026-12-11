@@ -4,6 +4,11 @@ use criterion::measurement::WallTime;
 use criterion::{BenchmarkGroup, BenchmarkId, Criterion};
 
 // Use the internal backends directly without exposing them in the library API.
+#[allow(
+    dead_code,
+    unused_imports,
+    reason = "only the library uses the dispatcher and runs the backend unit tests"
+)]
 #[path = "../../src/parser/backend/mod.rs"]
 mod backend;
 

@@ -29,6 +29,35 @@ redis-cli -2 GET greeting
 The default listener is `0.0.0.0:6379`. Use a trusted network or bind to loopback for local use. The server has no
 authentication or TLS, and restarting it clears all keys.
 
+### Run with Docker
+
+Publishing a GitHub release builds a Linux AMD64 image in `ghcr.io/thilapia/neru`.
+Use the release tag when pulling either a stable release or a prerelease. For example, a release tagged
+`v0.1.0-alpha.1` can be pulled with `docker pull ghcr.io/thilapia/neru:v0.1.0-alpha.1`.
+
+Build from the repository root and publish the server on loopback.
+
+```sh
+docker build -f docker/Dockerfile -t neru:local .
+docker run --rm -p 127.0.0.1:6379:6379 neru:local
+```
+
+The Debian slim image runs the release binary with glibc and jemalloc configured for four arenas.
+Neru sizes its I/O worker pool from the CPUs available to the container. To use a custom configuration,
+mount your TOML file at `/etc/neru/neru.toml`.
+
+On a dedicated 32-vCPU Linux host, this command applies the worker, shard and memory settings from the
+native EC2 benchmark. Its 46.18 GiB budget covers key and value bytes. Allow additional memory for the
+server, indexes and connection buffers.
+
+```sh
+docker run --rm --network host \
+  -e NERU_LISTEN_ADDR=127.0.0.1:6379 -e TOKIO_WORKER_THREADS=32 \
+  -e NERU_SHARD_COUNT=128 -e NERU_INITIAL_ENTRIES_PER_SHARD=256 \
+  -e NERU_BYTE_LIMIT_PER_SHARD=387416064 -e NERU_QUEUED_REQUEST_BYTES_PER_SHARD=3670014 \
+  neru:local
+```
+
 ## Alpha benchmarks
 
 On the same host, the previous Neru build served 6.20 million 4 KiB GET hits/s. The new build served 22.31 million
