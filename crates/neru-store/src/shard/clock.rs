@@ -2,6 +2,7 @@ use super::clock_slot::ClockSlot;
 use bytes::Bytes;
 use std::collections::TryReserveError;
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Dense second-chance ring indexed by the shard's resident entries.
 pub(super) struct Clock {
@@ -35,7 +36,7 @@ impl Clock {
         let index = self.slots.len();
         self.slots.push(ClockSlot {
             key,
-            referenced: false,
+            referenced: AtomicBool::new(false),
             selected: false,
         });
 
@@ -43,8 +44,10 @@ impl Clock {
     }
 
     /// Gives the entry a second chance at its next scan visit.
-    pub(super) fn touch(&mut self, index: usize) {
-        self.slots[index].referenced = true;
+    pub(super) fn touch(&self, index: usize) {
+        // Readers may touch the same slot concurrently. The eviction scan
+        // takes the shard write lock before inspecting and clearing this bit.
+        self.slots[index].referenced.store(true, Ordering::Relaxed);
     }
 
     /// Removes a slot and returns the key moved into its position, if any.
@@ -83,7 +86,7 @@ impl Clock {
                 continue;
             };
 
-            if std::mem::take(&mut slot.referenced) {
+            if std::mem::take(slot.referenced.get_mut()) {
                 continue;
             }
 

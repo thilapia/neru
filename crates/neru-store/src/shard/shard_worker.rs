@@ -5,12 +5,12 @@ use crate::store::SetInput;
 use crate::{SetOutcome, StoreConfig, StoreError};
 use crossfire::{RecvTimeoutError, Rx, mpsc};
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Instant, SystemTime};
 
 pub(crate) struct ShardWorker {
-    pub(crate) core: Arc<Mutex<ShardCore>>,
+    pub(crate) core: Arc<RwLock<ShardCore>>,
     pub(crate) thread: JoinHandle<()>,
 }
 
@@ -25,7 +25,7 @@ pub(crate) fn spawn_shard(
     shard
         .try_reserve_entries(config.initial_entries_per_shard)
         .map_err(io::Error::other)?;
-    let core = Arc::new(Mutex::new(shard));
+    let core = Arc::new(RwLock::new(shard));
     let worker_core = Arc::clone(&core);
     let thread = thread::Builder::new()
         .name(format!("neru-shard-{index}"))
@@ -36,12 +36,12 @@ pub(crate) fn spawn_shard(
 /// Handles queued commands and bounded expiration passes.
 pub(super) fn run_shard_loop(
     inbox: Rx<mpsc::Array<ShardRequest>>,
-    core: Arc<Mutex<ShardCore>>,
+    core: Arc<RwLock<ShardCore>>,
     clock: Instant,
 ) {
     loop {
         let wait = {
-            let mut shard = core.lock().unwrap();
+            let mut shard = core.write().unwrap();
             let now = clock.elapsed();
             if shard
                 .next_deadline()
@@ -66,7 +66,7 @@ pub(super) fn run_shard_loop(
             Err(RecvTimeoutError::Disconnected) => break,
         };
 
-        let mut shard = core.lock().unwrap();
+        let mut shard = core.write().unwrap();
         match request.command {
             ShardCommand::Set {
                 input,

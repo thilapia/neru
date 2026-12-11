@@ -1,5 +1,6 @@
 mod commands;
 mod connection_handler;
+mod connection_workers;
 mod reply;
 mod reply_writer;
 
@@ -19,6 +20,8 @@ pub(crate) struct RedisServer {
     /// Shared handle to the storage engine.
     store: Arc<Store>,
 
+    workers: connection_workers::ConnectionWorkers,
+
     /// Transport settings applied to each accepted socket.
     connection: ConnectionConfig,
 
@@ -31,6 +34,7 @@ impl RedisServer {
     fn new(config: ServerConfig) -> std::io::Result<Self> {
         Ok(Self {
             store: Store::start_configured(config.store)?,
+            workers: connection_workers::ConnectionWorkers::start()?,
             connection: config.connection,
             shutdown_grace: config.shutdown_grace,
         })
@@ -55,7 +59,7 @@ impl RedisServer {
         let server = tokio::task::spawn_blocking(move || Self::new(config))
             .await
             .wrap_err("store startup task failed")?
-            .wrap_err("could not start the store shards")?;
+            .wrap_err("could not start the server workers")?;
         tracing::info!(
             %address,
             store = ?store_config,
@@ -71,13 +75,13 @@ impl RedisServer {
 
     /// Accepts clients and drains their tasks within the shutdown grace period.
     async fn serve(
-        self,
+        mut self,
         listener: TcpListener,
         shutdown: CancellationToken,
     ) -> color_eyre::Result<()> {
         let mut connections = JoinSet::new();
         let mut result = loop {
-            let (socket, peer) = tokio::select! {
+            let (socket, peer, runtime) = tokio::select! {
                 biased;
                 _ = shutdown.cancelled() => break Ok(()),
                 Some(result) = connections.join_next(), if !connections.is_empty() => {
@@ -86,7 +90,7 @@ impl RedisServer {
                     }
                     continue;
                 }
-                accepted = listener.accept() => match accepted {
+                accepted = self.workers.accept(&listener) => match accepted {
                     Ok(connection) => connection,
                     Err(error) => break Err(error.into()),
                 }
@@ -94,11 +98,14 @@ impl RedisServer {
             let store = Arc::clone(&self.store);
             let shutdown = shutdown.child_token();
             let config = self.connection;
-            connections.spawn(async move {
-                if let Err(error) = connection_handler(socket, store, shutdown, config).await {
-                    tracing::debug!(%peer, %error, "Redis connection closed with an error");
-                }
-            });
+            connections.spawn_on(
+                async move {
+                    if let Err(error) = connection_handler(socket, store, shutdown, config).await {
+                        tracing::debug!(%peer, %error, "Redis connection closed with an error");
+                    }
+                },
+                runtime,
+            );
         };
 
         drop(listener);
@@ -123,7 +130,7 @@ impl RedisServer {
                 }
             }
         }
-        tokio::task::spawn_blocking(move || drop(self.store)).await?;
+        tokio::task::spawn_blocking(move || drop(self)).await?;
         result
     }
 }
@@ -155,6 +162,19 @@ mod tests {
             timeout(Duration::from_secs(3), client.read_exact(&mut reply)).await??;
             assert_eq!(&reply, b"+PONG\r\n");
         }
+
+        // Connections can run on distinct reactors and must see acknowledged writes.
+        clients[0]
+            .write_all(b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n")
+            .await?;
+        let mut ack = [0; 5];
+        timeout(Duration::from_secs(3), clients[0].read_exact(&mut ack)).await??;
+        assert_eq!(&ack, b"+OK\r\n");
+        clients[1]
+            .write_all(b"*2\r\n$3\r\nGET\r\n$1\r\nk\r\n")
+            .await?;
+        timeout(Duration::from_secs(3), clients[1].read_exact(&mut reply)).await??;
+        assert_eq!(&reply, b"$1\r\nv\r\n");
 
         shutdown.cancel();
         timeout(Duration::from_secs(3), server_task).await???;

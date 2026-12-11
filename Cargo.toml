@@ -38,3 +38,7 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 # error handling
 thiserror = { version = "2.0.21" }
 color-eyre = { version = "0.6.5" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

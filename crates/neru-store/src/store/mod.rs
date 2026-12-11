@@ -25,7 +25,7 @@ use crossfire::{MAsyncTx, Tx, mpsc, spsc};
 use std::io;
 use std::num::NonZeroUsize;
 use std::ops::Range;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, RwLock, RwLockWriteGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -44,7 +44,7 @@ pub struct Store {
     request_budgets: Option<Vec<Arc<RequestBudget>>>,
 
     /// Shard state shared with the workers for uncontended operations.
-    shards: Vec<Arc<Mutex<ShardCore>>>,
+    shards: Vec<Arc<RwLock<ShardCore>>>,
 
     /// Common epoch used by both inline commands and expiration maintenance.
     clock: Instant,
@@ -58,9 +58,9 @@ impl Store {
     const INLINE_PAYLOAD_BYTES: u64 = 16 * 1024;
 
     /// Gives a short, concurrent write a chance to finish before paying for a worker handoff.
-    fn try_inline_write(&self, shard: usize) -> Option<MutexGuard<'_, ShardCore>> {
+    fn try_inline_write(&self, shard: usize) -> Option<RwLockWriteGuard<'_, ShardCore>> {
         for _ in 0..32 {
-            if let Ok(core) = self.shards[shard].try_lock() {
+            if let Ok(core) = self.shards[shard].try_write() {
                 return Some(core);
             }
             std::hint::spin_loop();
@@ -226,19 +226,34 @@ impl Store {
 
     /// Returns a lease for a live value, or `None` if the key is missing or expired.
     pub async fn get(&self, key: Bytes) -> Result<Option<ReadLease>, StoreError> {
-        self.submit_inline_key(key, ShardCore::get, |key, reply| ShardCommand::Get {
+        self.submit_inline_key(
             key,
-            reply,
-        })
+            |shard, key| {
+                let core = shard.try_read().ok()?;
+                Some(core.get(key, self.clock.elapsed()))
+            },
+            |key, reply| ShardCommand::Get { key, reply },
+        )
         .await
     }
 
     /// Removes a key and returns whether it was live at the time of removal.
     pub async fn del(&self, key: Bytes) -> Result<bool, StoreError> {
-        self.submit_inline_key(key, ShardCore::del, |key, reply| ShardCommand::Del {
+        self.submit_inline_key(
             key,
-            reply,
-        })
+            |shard, key| {
+                // A miss can finish alongside other readers. Recheck under exclusive
+                // access before removing a resident key, including an expired entry.
+                if let Ok(core) = shard.try_read()
+                    && !core.contains_resident(key)
+                {
+                    return Some(false);
+                }
+                let mut core = shard.try_write().ok()?;
+                Some(core.del(key, self.clock.elapsed()))
+            },
+            |key, reply| ShardCommand::Del { key, reply },
+        )
         .await
     }
 
@@ -246,7 +261,10 @@ impl Store {
     pub async fn ttl(&self, key: Bytes) -> Result<Ttl, StoreError> {
         self.submit_inline_key(
             key,
-            |core, key, now| core.ttl(key, now),
+            |shard, key| {
+                let core = shard.try_read().ok()?;
+                Some(core.ttl(key, self.clock.elapsed()))
+            },
             |key, reply| ShardCommand::Ttl { key, reply },
         )
         .await
@@ -312,16 +330,16 @@ impl Store {
     async fn submit_inline_key<T: Send + 'static>(
         &self,
         key: Bytes,
-        inline: impl FnOnce(&mut ShardCore, &[u8], Duration) -> T,
+        inline: impl FnOnce(&RwLock<ShardCore>, &[u8]) -> Option<T>,
         make_command: impl FnOnce(Bytes, Tx<spsc::Array<T>>) -> ShardCommand,
     ) -> Result<T, StoreError> {
         let shard = self.router.shard_index(&key);
         let bytes = key.len() as u64;
         let permit = self.admit(shard, bytes).await?;
         if bytes <= Self::INLINE_PAYLOAD_BYTES
-            && let Ok(mut core) = self.shards[shard].try_lock()
+            && let Some(result) = inline(&self.shards[shard], &key)
         {
-            return Ok(inline(&mut core, &key, self.clock.elapsed()));
+            return Ok(result);
         }
         self.submit(shard, permit, |reply| make_command(key, reply))
             .await
@@ -402,7 +420,9 @@ mod tests {
         let mut ttl = std::pin::pin!(store.ttl(key.clone()));
         let mut del = std::pin::pin!(store.del(key.clone()));
         {
-            let _locked = store.shards[store.router.shard_index(&key)].lock().unwrap();
+            let _locked = store.shards[store.router.shard_index(&key)]
+                .write()
+                .unwrap();
             let mut cx = Context::from_waker(Waker::noop());
             assert!(ttl.as_mut().poll(&mut cx).is_pending());
             assert!(del.as_mut().poll(&mut cx).is_pending());
@@ -414,6 +434,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn inline_reads_complete_while_another_reader_holds_the_shard() {
+        let mut store = Store::start_configured(StoreConfig {
+            shard_count: NonZeroUsize::MIN,
+            ..StoreConfig::default()
+        })
+        .unwrap();
+        let key = Bytes::from_static(b"k");
+        store
+            .set(key.clone(), Bytes::from_static(b"value"))
+            .await
+            .unwrap();
+        // The startup maintenance pass takes a write lock. Stop the sole
+        // worker so a legitimately waiting writer cannot affect this test.
+        let store = Arc::get_mut(&mut store).unwrap();
+        store.inboxes.clear();
+        store.workers.pop().unwrap().join().unwrap();
+        let _reader = store.shards[0].read().unwrap();
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut get = std::pin::pin!(store.get(key.clone()));
+        assert!(
+            matches!(get.as_mut().poll(&mut cx), Poll::Ready(Ok(Some(value))) if value.as_ref() == b"value")
+        );
+        let mut ttl = std::pin::pin!(store.ttl(key));
+        assert!(matches!(
+            ttl.as_mut().poll(&mut cx),
+            Poll::Ready(Ok(Ttl::Persistent))
+        ));
+        let mut del = std::pin::pin!(store.del(Bytes::from_static(b"missing")));
+        assert!(matches!(del.as_mut().poll(&mut cx), Poll::Ready(Ok(false))));
+    }
+
+    #[tokio::test]
     async fn contended_get_and_set_wait_for_the_shard() {
         let store = Store::start_configured(StoreConfig::default()).unwrap();
         let key = Bytes::from_static(b"k");
@@ -421,7 +473,7 @@ mod tests {
         let value = Bytes::from_static(&[0xff; 4096]);
         let mut set = std::pin::pin!(store.set(key.clone(), value.clone()));
         {
-            let _locked = store.shards[shard].lock().unwrap();
+            let _locked = store.shards[shard].write().unwrap();
             let mut cx = Context::from_waker(Waker::noop());
             assert!(matches!(set.as_mut().poll(&mut cx), Poll::Pending));
         }
@@ -429,7 +481,7 @@ mod tests {
 
         let mut get = std::pin::pin!(store.get(key));
         {
-            let _locked = store.shards[shard].lock().unwrap();
+            let _locked = store.shards[shard].write().unwrap();
             let mut cx = Context::from_waker(Waker::noop());
             assert!(matches!(get.as_mut().poll(&mut cx), Poll::Pending));
         }
@@ -477,7 +529,7 @@ mod tests {
         .unwrap();
         let mut set = Box::pin(store.set_from_frame(frame, 0..1, 8..1032, SetOptions::default()));
         {
-            let _locked = store.shards[0].lock().unwrap();
+            let _locked = store.shards[0].write().unwrap();
             assert!(
                 set.as_mut()
                     .poll(&mut Context::from_waker(Waker::noop()))

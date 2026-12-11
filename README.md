@@ -55,6 +55,9 @@ Median pipeline p99 fell from 380 to 305 µs, while median peak server memory (R
 
 ## Configuration
 
+The listener assigns connections round-robin to I/O workers. Each worker polls its own sockets and runs their
+command handlers. Set `TOKIO_WORKER_THREADS` to override the default of one I/O worker per available logical CPU.
+
 The server defaults to 16 shards with 4 MiB each for key and value storage. A leased value stays charged until its last
 reader releases it. Indexes and network buffers sit outside this budget.
 

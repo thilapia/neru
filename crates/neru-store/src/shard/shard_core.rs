@@ -290,17 +290,21 @@ impl ShardCore {
     }
 
     /// Get a read lease for a value, if the key is present and the TTL has not expired.
-    pub(crate) fn get(&mut self, key: &[u8], now: Duration) -> Option<ReadLease> {
+    pub(crate) fn get(&self, key: &[u8], now: Duration) -> Option<ReadLease> {
         let entry = self
             .entries
             .get(key)
             .filter(|entry| entry.is_live_at(now))?;
 
-        if let (Some(clock), Some(slot)) = (&mut self.clock, entry.clock_slot) {
+        if let (Some(clock), Some(slot)) = (&self.clock, entry.clock_slot) {
             clock.touch(slot);
         }
 
         Some(entry.lease())
+    }
+
+    pub(crate) fn contains_resident(&self, key: &[u8]) -> bool {
+        self.entries.contains_key(key)
     }
 
     /// Deletes an existing value associated with a key.
@@ -1008,7 +1012,7 @@ mod tests {
         use crate::shard::{ShardCommand, shard_worker::run_shard_loop};
         use crossfire::{mpsc, spsc};
         use std::{
-            sync::{Arc, Mutex, atomic::Ordering},
+            sync::{Arc, RwLock, atomic::Ordering},
             thread,
             time::Instant,
         };
@@ -1017,7 +1021,7 @@ mod tests {
         let returned = shard.budget.returned();
         let (sender, inbox) = mpsc::bounded_blocking(1);
         let worker = thread::spawn(move || {
-            run_shard_loop(inbox, Arc::new(Mutex::new(shard)), Instant::now());
+            run_shard_loop(inbox, Arc::new(RwLock::new(shard)), Instant::now());
         });
         let (reply, completion) = spsc::bounded_blocking(1);
         let timeout = Duration::from_secs(2);
