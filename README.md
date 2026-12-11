@@ -32,10 +32,13 @@ authentication or TLS, and restarting it clears all keys.
 ### Run with Docker
 
 Publishing a GitHub release builds a Linux AMD64 image in `ghcr.io/thilapia/neru`.
-Use the release tag when pulling either a stable release or a prerelease. For example, a release tagged
-`v0.1.0-alpha.1` can be pulled with `docker pull ghcr.io/thilapia/neru:v0.1.0-alpha.1`.
+Once the `v0.1.0` image is published, use the following command to run it on loopback.
 
-Build from the repository root and publish the server on loopback.
+```sh
+docker run --rm -p 127.0.0.1:6379:6379 ghcr.io/thilapia/neru:v0.1.0
+```
+
+To build the image locally, run these commands from the repository root.
 
 ```sh
 docker build -f docker/Dockerfile -t neru:local .

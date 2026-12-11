@@ -542,7 +542,7 @@ dependencies = [
 
 [[package]]
 name = "neru-server"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "bytes",
  "color-eyre",
@@ -559,7 +559,7 @@ dependencies = [
 
 [[package]]
 name = "neru-store"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "ahash",
  "bytes",
