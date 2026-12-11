@@ -4,6 +4,9 @@
 over pipelined RESP2, or embed the async store in a Rust application without a Tokio
 runtime.
 
+**Neru is VERY fast on pipelined reads.** On a 32-vCPU EC2 host over TCP loopback, Neru served **22.31 million
+4 KiB GET hits per second**, **30.58×** the throughput of Redis 8.10.4 with 32 connections at pipeline depth 16.
+
 Each shard has a byte budget for binary keys and values. GET replies share the stored value through a read lease, and
 same-size SET overwrites can reuse the buffer once readers release it.
 
@@ -28,18 +31,39 @@ authentication or TLS, and restarting it clears all keys.
 
 ## Alpha benchmarks
 
-With **256 shards**, Neru served **6.24 million 4 KiB GET hits/s** and **5.47 million 4 KiB SET overwrites/s**.
-A mix of 90% GET hits and 10% overwrites reached **6.34 million ops/s**. Neru and its client ran natively on
-the same 32-vCPU EC2 `c8a.8xlarge` Spot instance over TCP loopback (`127.0.0.1`).
+On the same host, the previous Neru build served 6.20 million 4 KiB GET hits/s. The new build served 22.31 million
+and cut p99 latency for a 16-command GET pipeline from **304.28 µs to 29.66 µs**. With a single connection issuing
+one 4 KiB GET at a time, Neru reached **1.03×** Redis throughput.
 
-![256-shard Neru throughput relative to an earlier Redis 8.10.4 native EC2 loopback run. For 4 KiB values, GET hits reached 8.63×, 90% GET and 10% SET reached 8.01×, SET overwrites reached 12.34×, and cold SET inserts reached 5.02×. For 32-byte values, GET hits reached 5.19×.](.github/benchmark-throughput.svg)
+![Neru throughput divided by Redis throughput on native EC2 loopback, with 32 connections at pipeline depth 16. For 4 KiB values, GET hits reached 30.58×, the 90% GET mix reached 16.18×, SET overwrites reached 37.00×, and cold SET inserts reached 6.85×. For 32-byte values, GET hits reached 19.11×.](.github/benchmark-throughput.svg)
 
-The chart compares Neru's three-trial medians with four-trial medians from an earlier Redis 8.10.4 loopback run
-on the same instance type. Both runs used 32 client connections at pipeline depth 16 and 10,000 keys. Neru used
-four jemalloc arenas and a 46.18 GiB total key/value budget. Redis ran with persistence disabled.
+<details>
+<summary>Throughput for all 10 workloads</summary>
 
-For 4 KiB GET hits, 256 shards delivered **13.4% more throughput** than the 64-shard control in the same sweep.
-Median pipeline p99 fell from 380 to 305 µs, while median peak server memory (RSS) rose from 60.8 to 78.6 MiB.
+| Workload | Neru (ops/s) | Redis 8.10.4 (ops/s) | Neru / Redis |
+|---|---:|---:|---:|
+| 4 KiB GET hit | 22,308,172 | 729,583 | 30.58× |
+| 32 B GET hit | 29,022,354 | 1,518,685 | 19.11× |
+| 4 KiB, 90% GET hits / 10% SET overwrites | 12,969,748 | 801,590 | 16.18× |
+| 4 KiB SET overwrite | 16,384,772 | 442,773 | 37.00× |
+| 4 KiB cold SET insert | 2,204,167 | 322,000 | 6.85× |
+| Alternating SET and DEL of an existing key | 11,773,828 | 1,389,803 | 8.47× |
+| TTL | 30,559,908 | 1,609,877 | 18.98× |
+| Two-key DEL miss | 4,279,198 | 1,519,850 | 2.82× |
+| PING | 50,231,898 | 1,827,077 | 27.49× |
+| 4 KiB GET hit, one connection at depth 1 | 140,640 | 136,068 | 1.03× |
+
+</details>
+
+The client and each server ran natively on the same 32-vCPU EC2 `c8a.8xlarge` over TCP loopback. Results are
+medians of four interleaved trials per server and workload. Pipelined runs used 32 connections at depth 16.
+Warm workloads started with 10,000 keys and ran for two timed seconds after a one-second warmup. Cold inserts
+filled an empty server with 10,000 keys. The client checked every reply. Neru (`249c109`) used 32 I/O workers,
+128 shards, four jemalloc arenas and a 46.18 GiB key/value budget. Redis used its default threading settings
+with persistence disabled.
+
+In a separate test with 31 readers and one writer sharing a single key, the writer dropped from 182,351 SET/s
+on the previous Neru build to 114,230 SET/s. On Docker Desktop, pipelined 4 KiB GET hits reached 5.32× Redis throughput.
 
 ## Supported commands
 
