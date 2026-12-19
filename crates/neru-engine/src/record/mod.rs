@@ -5,6 +5,7 @@ mod key;
 mod meta;
 mod revision;
 mod view;
+mod edit;
 
 pub use key::KeyRef;
 pub use meta::Meta;
