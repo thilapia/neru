@@ -27,5 +27,7 @@
 mod mutation;
 mod record;
 
-pub use mutation::{Action, DeadlineCondition, Expiry, Guard, PutExpiry};
-pub use record::{KeyRef, Meta, RecordRef, Revision};
+pub use mutation::{
+    Action, DeadlineCondition, Effect, Expiry, Guard, Outcome, PutExpiry, UnchangedReason,
+};
+pub use record::{Edit, KeyRef, Meta, RecordRef, Revision};

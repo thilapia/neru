@@ -11,3 +11,4 @@ pub use key::KeyRef;
 pub use meta::Meta;
 pub use revision::Revision;
 pub use view::RecordRef;
+pub use edit::Edit;
