@@ -4,7 +4,9 @@
 mod key;
 mod meta;
 mod revision;
+mod view;
 
 pub use key::KeyRef;
 pub use meta::Meta;
 pub use revision::Revision;
+pub use view::RecordRef;

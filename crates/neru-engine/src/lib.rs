@@ -26,4 +26,4 @@
 
 mod record;
 
-pub use record::{KeyRef, Meta, Revision};
+pub use record::{KeyRef, Meta, RecordRef, Revision};
