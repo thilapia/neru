@@ -23,3 +23,7 @@
 //! | `default`     | All      | Enables no optional features.          |
 //! | `avx512`      | x86_64   | Enables AVX-512 hardware acceleration. |
 //! | `neon`        | aarch64  | Enables NEON hardware acceleration.    |
+
+mod record;
+
+pub use record::KeyRef;
