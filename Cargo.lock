@@ -531,6 +531,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "neru-engine"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "neru-resp2"
 version = "0.1.0"
 dependencies = [

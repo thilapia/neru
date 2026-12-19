@@ -1,0 +1,17 @@
+[package]
+name = "neru-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+categories.workspace = true
+
+[features]
+default = []
+avx512 = []
+neon = []
+
+[dependencies]
+# error handling
+thiserror = { workspace = true }

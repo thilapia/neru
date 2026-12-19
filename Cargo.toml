@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/neru-resp2","crates/neru-server", "crates/neru-store"]
+members = ["crates/neru-engine","crates/neru-resp2","crates/neru-server", "crates/neru-store"]
 
 [workspace.package]
 version = "0.1.0"
