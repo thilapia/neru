@@ -24,6 +24,8 @@
 //! | `avx512`      | x86_64   | Enables AVX-512 hardware acceleration. |
 //! | `neon`        | aarch64  | Enables NEON hardware acceleration.    |
 
+mod mutation;
 mod record;
 
+pub use mutation::Guard;
 pub use record::{KeyRef, Meta, RecordRef, Revision};
